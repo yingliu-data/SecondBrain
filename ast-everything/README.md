@@ -248,51 +248,10 @@ Both run from this folder, inside SecondBrain or on their own.
 
 ## Inside SecondBrain
 
-In SecondBrain the package is a member of the root uv workspace, and agent-api
-depends on it (`ast-everything = { workspace = true }`). The credentials come from
-`.env` at the repository root (see `.env.example`), and the local sandbox strips
-`MONGODB_*` from the guest's environment.
+In SecondBrain the package is a member of the root uv workspace (`uv sync --all-packages`
+at the repo root, `uv run pytest` here). Nothing in the current SecondBrain plan
+(PLAN.md draft 7, the OpenHands agent-server) uses it yet: the `ast_index` skill and the
+session memory index that offered its tools and indexed chat sessions were part of the
+engine removed on 2026-11-29 (`git log` before that date). Wiring the tools into OpenHands
+would be one more MCP server beside `tools/`, holding the `MONGODB_*` credentials on the host.
 
-**The tools.** agent-api offers them to its agents as the host tools of its
-`ast_index` skill ([agent-api/app/skills/ast_index/](../agent-api/app/skills/ast_index/)),
-so the credentials stay on the host and the guest never sees them. The skill gives
-`AstTools` the session's workspace (as of the end of the last task) and hides the other
-users' memory sources (those with session records): an unscoped search leaves them out,
-`ast_sources` does not list them, and a `scope` or an ID in one of them is refused. Its
-`private_roots` are `USERS_ROOT` and `SESSIONS_ROOT`, so `ast_index(path=...)` cannot
-index any user's memory files or session workspace (the session's own workspace is
-reached through `workspace_path`). In the agent-api container a host path is visible
-only when mounted.
-
-**The memory index.** agent-api runs `index_session` on the host
-([memory_index.py](../agent-api/app/host/memory_index.py)), from the session's event
-log, when `MEMORY_INDEX` is on (default off): when a session's Worker closes (idle
-eviction, `HARNESS_WORKER_EVICT_S`), when its log has not changed for 30 minutes
-(checked every 5), and at startup for every session changed since its last index (the
-record's `log_mtime`: the newest log write read before the turns). A check indexes at
-most 20 sessions and logs the size of a larger backlog, so the first start drains past
-sessions over the next checks. The guest tenant is not indexed. A failed run is a
-warning, and the next check tries again, after the sessions that did not fail. Every
-turn goes to Atlas and is embedded there, billed per token; to stop, turn
-`MEMORY_INDEX` off and restart agent-api (the nodes stay in the store).
-
-Memory files are indexed from three places:
-- **On write:** a file `remember` writes or `forget` removes is indexed straight away,
-  in the background.
-- **With its session:** the files the session wrote or removed, both the user's
-  (`{USERS_ROOT}/<user>/memory/`) and the session's own (its `remember(scope=session)` files
-  and compaction summaries).
-- **By each check:** `sync_memory` over each user's memory folder, which covers files
-  written by hand or before the index was on. A missing folder changes nothing.
-
-A user's indexing runs under one lock in agent-api.
-
-**Recall.** For each new message, after the memory files recalled by description, the
-Worker adds up to `MEMORY_RECALL_LIMIT` (2) nodes of the user's graph that `recall` finds
-with a score of `MEMORY_RECALL_MIN_SCORE` (0.8) or more. These are turns of other sessions
-and memory files, never the current session's and never a file already recalled. Recall
-gives up after 2 s or on any error, and the message goes without it. Tune the minimum
-score against real queries: Atlas's score depends on the embedding model.
-
-**Tests.** `uv sync --all-packages` at the repository root, then `uv run pytest -n auto`
-in `ast-everything/`, a separate run from the other members, as in CI.

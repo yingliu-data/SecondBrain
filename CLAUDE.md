@@ -6,15 +6,6 @@
 >
 > Do NOT create or duplicate agent docs inside this repo's `.claude/` folder.
 
-## Centralized Agent Docs
-
-| Document | Path | Purpose |
-|----------|------|---------|
-| Project Structure | `/Users/sophia/Local Projects/.claude/SecondBrain-AGENT/PROJECT_STRUCTURE.md` | Architecture, containers, endpoints, skills |
-| Development Workflow | `/Users/sophia/Local Projects/.claude/SecondBrain-AGENT/dev/SKILL.md` | Full dev workflow skill (`/develop`) |
-| iOS Test Workflow | `/Users/sophia/Local Projects/.claude/SecondBrain-AGENT/ios-test/SKILL.md` | iOS test skill (`/ios-test`) |
-| VSCode Workspace | `/Users/sophia/Local Projects/.claude/SecondBrain-AGENT/SecondBrain.code-workspace` | Multi-root workspace (SecondBrain + IndexApp + .claude) |
-
 ## Repos
 
 | Repo | Local Path | GitHub |
@@ -22,19 +13,23 @@
 | **SecondBrain** (backend) | `/Users/sophia/Local Projects/SecondBrain/` | `github.com/yingliu-data/SecondBrain` |
 | **IndexApp** (iOS) | `/Users/sophia/Local Projects/IndexApp/` | `github.com/yingliu-data/IndexApp` |
 
+## Shape (PLAN.md draft 8)
+
+The agent engine is the OpenHands agent-server (`openhands` in [docker-compose.yml](docker-compose.yml),
+pinned by `OPENHANDS_IMAGE_TAG` in `.env`). The iPhone app talks to it directly through the
+Cloudflare tunnel. This repo holds what surrounds it:
+
+- [tools/](tools/) — the `assistant` MCP server OpenHands calls (`web_search`), `python -m tools_mcp.server`
+- [ast-everything/](ast-everything/) — the AST/document index library on MongoDB Atlas (out of scope for the current plan; unused, untouched)
+- [docker-compose.yml](docker-compose.yml) — vLLM (`secondbrain-llm`), openhands, tools, cloudflared
+- [PLAN.md](PLAN.md) — the design of record and the milestones; `scripts/openhands-setup.py` (M1, not yet written) creates the LLM profiles, MCP servers and agent profile
+
+The previous engine (harness microVM guest, mcp-gateway, Temporal flows, the agent-api
+FastAPI server with its skills, tenants and auth) was removed on 2026-11-29; `git log` before
+that date has it. The avatar page (robot.yingliu.site) has no backend until a later draft.
+
 ## Quick Reference
 
-- Backend entry point: [agent-api/app/main.py](agent-api/app/main.py)
-- Config & system prompt: [agent-api/app/config.py](agent-api/app/config.py)
-- LLM vendor and local chat: `agent-api/data/config.json` holds the vendor (vllm, openai, anthropic, gemini) and any setting by its env name (see [config.json.example](agent-api/config.json.example); env vars win; restart to apply); terminal chat on the local sandbox: `cd agent-api && uv run python -m app.cli [--session NAME]` ([app/cli.py](agent-api/app/cli.py))
-- Agent engine (host half): [agent-api/app/host/worker.py](agent-api/app/host/worker.py) drives one microVM guest per session; the guest harness (stdlib, event-sourced) is [harness/guest/](harness/guest/), the shared wire/event protocol [harness/protocol/](harness/protocol/), design and runbooks in [harness/docs/](harness/docs/)
-- Auth middleware: [agent-api/app/auth/middleware.py](agent-api/app/auth/middleware.py)
-- Skills folder: [agent-api/app/skills/](agent-api/app/skills/)
-- AST index of projects and documents in MongoDB Atlas: the [ast-everything/](ast-everything/) library (Python and Markdown parsers, indexer, search), its agent tools in `ast_everything/tools.py` (usable by any Python agent), offered to SecondBrain's agents as host tools by the `ast_index` skill ([agent-api/app/skills/ast_index/](agent-api/app/skills/ast_index/)); credentials `MONGODB_*` in the repo `.env` (see [ast-everything/README.md](ast-everything/README.md))
-- Tenants ("entries", per-API-key toolsets): [agent-api/app/tenants/](agent-api/app/tenants/) — config `data/tenants.json` (see [tenants.json.example](agent-api/tenants.json.example)), restart to apply; its `mcp_servers` lists are ignored by agent-api (MCP access lives in the gateway's `gateway.json`, generated with `cd mcp-gateway && uv run python -m app.migrate_config ../agent-api/data/tenants.json > data/gateway.json`)
-- MCP: the [mcp-gateway/](mcp-gateway/) service (own container, config `mcp-gateway/data/gateway.json` — see [gateway.json.example](mcp-gateway/gateway.json.example), restart to apply) fronts every upstream MCP server; guests reach it through [agent-api/app/host/gateway_forwarder.py](agent-api/app/host/gateway_forwarder.py) — first server: wcc-pipeline `workspace/mcp_server/`
-- Temporal session workflows and schedules: [flows/](flows/) (activities in [agent-api/app/host/activities.py](agent-api/app/host/activities.py))
-- Tests: one uv workspace (root `pyproject.toml` + the one `uv.lock`; members `harness`, `flows`, `agent-api`, `mcp-gateway`, `ast-everything`): `uv sync --all-packages` at the root, then `uv run pytest -n auto` in each member dir (`harness/`, `flows/`, `agent-api/`, `mcp-gateway/`, `ast-everything/`) — separate pytest runs, as in CI ([.github/workflows/test.yml](.github/workflows/test.yml)); after a dependency change `uv lock` at the root
-- Replay / verify session event logs: `cd harness && uv run python -m protocol.replay verify <session_dir>` (see [harness/docs/REPLAY.md](harness/docs/REPLAY.md))
-- CI/CD: [.github/workflows/deploy_agent_api.yml](.github/workflows/deploy_agent_api.yml), [.github/workflows/build_mcp_gateway.yml](.github/workflows/build_mcp_gateway.yml) (images build from the repo root)
-- Docker: [docker-compose.yml](docker-compose.yml)
+- Tests: one uv workspace (root `pyproject.toml` + the one `uv.lock`; members `tools`, `ast-everything`): `uv sync --all-packages` at the root, then `uv run pytest -n auto` in each member dir, separate runs as in CI ([.github/workflows/test.yml](.github/workflows/test.yml)); after a dependency change `uv lock` at the root
+- Lint: `uvx ruff@0.14.0 check .`
+- OpenHands API: `GET http://<server>/openapi.json` of the running container is the reference for the pinned version

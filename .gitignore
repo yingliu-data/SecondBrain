@@ -1,6 +1,5 @@
 # ── SecondBrain project-specific ─────────────────────────
 /models/
-agent-api/data/
 .claude/
 .agent/
 

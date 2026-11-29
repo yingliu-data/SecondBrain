@@ -1,0 +1,12 @@
+# BuildKit reads <Dockerfile>.dockerignore for a root-context build: send
+# only what the tools image needs (the frozen workspace lock needs every
+# member's pyproject.toml).
+*
+!pyproject.toml
+!uv.lock
+!tools/pyproject.toml
+!tools/tools_mcp
+!ast-everything/pyproject.toml
+**/__pycache__
+**/*.pyc
+**/.venv

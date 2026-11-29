@@ -1,7 +1,7 @@
 services:
   # -- LLM Inference (vLLM) ------------------------------------------------
   # OpenAI-compatible server. Serves /v1/chat/completions and /health on :8080,
-  # so the URL contract with agent-api (http://secondbrain-llm:8080) is unchanged.
+  # reached by OpenHands' `vllm` LLM profile at http://secondbrain-llm:8080/v1.
   llm:
     profiles: ["local-llm"]   # Only starts with: docker compose --profile local-llm up -d llm
     image: vllm/vllm-openai:v0.11.0
@@ -44,145 +44,47 @@ services:
       retries: 3
       start_period: 300s
 
-  # -- Agent API (FastAPI brain) -------------------------------------------
-  # CI builds and pushes the image (see .github/workflows/deploy_agent_api.yml);
-  # deploys are `docker compose pull agent-api && up -d`. Rollback: retag a
-  # previous :<git-sha> image from GHCR.
-  agent-api:
-    image: ghcr.io/yingliu-data/secondbrain-agent-api:latest
-    stop_grace_period: 20s                      # shutdown parks running guests (HARNESS_SHUTDOWN_PARK_S 8 s + snapshot)
-    build:
-      context: .                                # the uv workspace root: harness/ + flows/ are workspace members
-      dockerfile: agent-api/Dockerfile
-    container_name: secondbrain-agent-api
+  # -- OpenHands agent-server (the agent engine; PLAN.md) --------------------
+  # The iPhone app talks to it directly through the tunnel: REST under /api,
+  # the event WebSocket under /sockets. Pinned by tag in .env; an upgrade is a
+  # tag bump + scripts/openhands-setup.py (profiles, MCP servers, smoke test).
+  openhands:
+    image: ghcr.io/openhands/agent-server:${OPENHANDS_IMAGE_TAG:-1.64.1-python}
+    container_name: secondbrain-openhands
     restart: unless-stopped
     environment:
-      - API_SECRET_KEY=${API_SECRET_KEY}
-      - LOG_LEVEL=warning
-      - MAX_TOOL_CALLS_PER_TURN=10
-      - MAX_INPUT_LENGTH=4096
-      - MCP_GATEWAY_URL=http://mcp-gateway:8090
-      - INTERNAL_TOKEN=${INTERNAL_TOKEN}          # shared bearer with mcp-gateway (both directions)
-      # ast_index skill (ast-everything): the MongoDB Atlas store, from .env
-      - MONGODB_USERNAME=${MONGODB_USERNAME:-}
-      - MONGODB_PASSWORD=${MONGODB_PASSWORD:-}
-      - MONGODB_HOST=${MONGODB_HOST:-}
-      - MONGODB_DB=${MONGODB_DB:-secondbrain}
-      # Harness tenants run through the Temporal session workflow (and the
-      # worker runs in this process); unset TEMPORAL_ADDRESS -> direct path.
-      - TEMPORAL_ADDRESS=temporal:7233
-      - TEMPORAL_NAMESPACE=secondbrain
-      # Engine `harness` sandbox: one Firecracker microVM per session (the
-      # image carries firecracker + mkfs.ext4). Needs /dev/kvm. On a box
-      # without KVM set HARNESS_SANDBOX=local in .env AND drop the device
-      # with a docker-compose.override.yml (auto-loaded, not committed):
-      #   services:
-      #     agent-api:
-      #       devices: !reset []
-      - HARNESS_SANDBOX=${HARNESS_SANDBOX:-firecracker}
-      - HARNESS_KERNEL=/opt/harness-image/vmlinux
-      - HARNESS_ROOTFS=/opt/harness-image/rootfs.ext4      # IMAGE_VERSION sits next to it
-      - HARNESS_WORKSPACE_TEMPLATE=/opt/harness-image/workspace-template.img  # fallback only (mkfs.ext4 is in the image)
-      - HARNESS_VM_CACHE=/var/lib/secondbrain/vm            # base/ snapshot lives here
-    depends_on:
-      temporal:
-        condition: service_started               # not healthy: the direct path works without it
+      - OH_SESSION_API_KEYS_0=${OH_SESSION_API_KEYS_0}   # the app's X-Session-API-Key
+      - OH_SECRET_KEY=${OH_SECRET_KEY}                   # encrypts stored LLM keys; keep stable
     volumes:
-      - ./agent-api/data:/root/agent-api/data   # Persistent data (logs, db, tenants.json)
-      - /var/run/docker.sock:/var/run/docker.sock  # Auto-start local LLM on fallback
-      # Harness VM cache (HARNESS_VM_CACHE default): vmlinux, rootfs.ext4,
-      # IMAGE_VERSION, workspace-template.img and the base snapshot in base/.
-      # Read-write so `python -m app.host.sandbox.base_snapshot build-base` can
-      # (re)build base/ in place (harness/docs/RUNBOOK-M3.md).
-      - ~/data/SecondBrain/vm:/var/lib/secondbrain/vm
-      # Guest image outputs of `cd harness/image && make image`: vmlinux,
-      # rootfs.ext4, workspace-template.img, IMAGE_VERSION. build.sh replaces
-      # files by rename, so running VMs keep the old inode; rebuild the base
-      # snapshot after a rebuild (harness/docs/RUNBOOK-M3.md).
-      - ./harness/image/out:/opt/harness-image:ro
-    # Firecracker microVMs for engine `harness`: KVM is required. No
-    # /dev/vhost-vsock: Firecracker's vsock is emulated in the VMM over Unix
-    # sockets (and compose refuses to start when a listed device is missing).
-    devices:
-      - /dev/kvm:/dev/kvm
+      # conversations, profiles and MCP settings (the server's cwd is /, data under /workspace);
+      # the image runs as user `openhands`: chown the host dir to its uid once
+      - ~/data/SecondBrain/openhands:/workspace
     networks:
-      - llm_internal
-      - tunnel_network
-      - agent-net                               # Shared with wcc-mcp container: http://wcc-mcp:8765
+      - llm_internal        # secondbrain-llm
+      - tunnel_network      # cloudflared + tools
+      - agent-net           # wcc-mcp
     extra_hosts:
-      - "host.docker.internal:host-gateway"     # Reach host-run MCP servers
-    # Local LLM (vLLM) is the only provider. Start it with:
-    #   docker compose --profile local-llm up -d llm
-    # agent-api will auto-start it via the docker.sock mount if it goes down.
-
-  # -- MCP gateway -----------------------------------------------------------
-  # One MCP server for the guest (POST /mcp via agent-api's forwarder), one
-  # client per upstream MCP server, per-tenant policy, per-session pins
-  # (harness/docs/GATEWAY.md). Config: ./mcp-gateway/data/gateway.json
-  # (`python -m app.migrate_config tenants.json`); pins persist in
-  # ./mcp-gateway/data/gateway-state. Not published on a host port.
-  mcp-gateway:
-    image: ghcr.io/yingliu-data/secondbrain-mcp-gateway:latest
-    build:
-      context: .                                # the uv workspace root: harness/ (protocol) is a workspace member
-      dockerfile: mcp-gateway/Dockerfile
-    container_name: secondbrain-mcp-gateway
-    restart: unless-stopped
-    environment:
-      - GATEWAY_CONFIG=/data/gateway.json
-      - GATEWAY_STATE_DIR=/data/gateway-state
-      - AGENT_API_URL=http://agent-api:8000
-      - INTERNAL_TOKEN=${INTERNAL_TOKEN}
-      - LOG_LEVEL=info
-    volumes:
-      - ./mcp-gateway/data:/data                # gateway.json + gateway-state/pins
-    networks:
-      - llm_internal                            # agent-api <-> gateway
-      - agent-net                               # upstreams: http://wcc-mcp:8765
-    extra_hosts:
-      - "host.docker.internal:host-gateway"     # host-run MCP servers
+      - "host.docker.internal:host-gateway"
     healthcheck:
-      test: ["CMD-SHELL", "python -c 'import urllib.request,sys;sys.exit(0 if urllib.request.urlopen(\"http://localhost:8090/healthz\",timeout=3).status==200 else 1)'"]
+      test: ["CMD-SHELL", "python -c 'import urllib.request,sys;sys.exit(0 if urllib.request.urlopen(\"http://localhost:8000/health\",timeout=3).status==200 else 1)'"]
       interval: 30s
-      timeout: 5s
+      timeout: 10s
       retries: 3
-      start_period: 10s
+      start_period: 60s
 
-  # -- Temporal (session workflows, timers, schedules) ----------------------
-  # Dev server with a SQLite file on the bind mount and the UI bundled
-  # (harness/docs/FLOWS.md). gRPC 7233 is reachable only on llm_internal
-  # (agent-api: temporal:7233), never published; the UI is on 127.0.0.1:8233
-  # (ssh -L 8233:localhost:8233). The image runs as uid 1000 ("temporal"):
-  # first time, `mkdir -p agent-api/data/temporal && sudo chown 1000:1000 agent-api/data/temporal`.
-  # Retention 30 days: `docker compose exec temporal temporal operator namespace
-  # update --namespace secondbrain --retention 720h` once after the first start.
-  temporal:
-    image: temporalio/temporal:1.9.1            # CLI 1.9.1 = Server 1.32.0, UI 2.54.1 (spikes/temporal.md)
-    container_name: secondbrain-temporal
+  # -- tools: the assistant's MCP server (web_search) ------------------------
+  # Registered in OpenHands as the `assistant` MCP server at
+  # http://tools:8000/mcp/assistant (streamable HTTP). Built from the repo root.
+  tools:
+    build:
+      context: .
+      dockerfile: tools/Dockerfile
+    image: ghcr.io/yingliu-data/secondbrain-tools:latest
+    container_name: secondbrain-tools
     restart: unless-stopped
-    command:
-      - server
-      - start-dev
-      - --ip=0.0.0.0
-      - --db-filename=/data/temporal.db
-      - --namespace=secondbrain
-      - --ui-port=8233
-      - --log-level=warn
-    volumes:
-      - ./agent-api/data/temporal:/data         # temporal.db (workflows, histories, schedules)
-    ports:
-      - "127.0.0.1:8233:8233"                   # UI only, localhost only
     networks:
-      - llm_internal                            # agent-api <-> temporal:7233 (internal, no egress)
-      - temporal_ui                             # only so the UI port can be published
-    healthcheck:
-      test: ["CMD", "temporal", "operator", "cluster", "health", "--address", "localhost:7233"]
-      interval: 15s
-      timeout: 5s
-      retries: 5
-      start_period: 20s
+      - tunnel_network      # reachable by openhands; has internet for the search backend
 
-  # -- Cloudflare Tunnel ---------------------------------------------------
   cloudflared:
     image: cloudflare/cloudflared:latest
     container_name: secondbrain-cloudflared
@@ -220,7 +122,5 @@ networks:
     internal: true    # No internet access for LLM
   tunnel_network:
     driver: bridge
-  temporal_ui:
-    driver: bridge    # temporal only: a container on internal networks alone cannot publish a port
   agent-net:
     external: true    # Created once on the VM (docker network create agent-net); wcc-mcp joins it too

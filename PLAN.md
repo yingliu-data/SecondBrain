@@ -1,448 +1,569 @@
-# SecondBrain Agent Harness — implementation plan (draft 6: microVM · MCP gateway · Temporal)
+# SecondBrain on OpenHands — implementation plan (draft 12)
 
-Scope: replace the agent loop inside `agent-api` with the harness from the v4.1
-diagram, run it inside a **microVM per session**, put an **MCP gateway** between the
-agent and every tool server, and drive long-running work with **Temporal**.
-The FastAPI surface, the iPhone contract, the session directories, the skills and
-the tenants file stay.
+Scope: the OpenHands agent-server is the iPhone app's backend, on plain Docker Compose, with
+the minimum around it: the local vLLM, the Cloudflare tunnel and Access, a `tools` MCP server
+with web search. The wcc tools come later (§4), as does OpenShell (§9). The old engine's
+removal is staged on `staging` and not committed yet: the last commit, `a01eaad`, still has
+the old engine and is where §4 reads the old gateway from. The removal is committed before
+M1 starts, and §7's prod switch names that commit.
 
-**Security is out of scope for this plan.** Isolation hardening, egress policy,
-secret injection, identity binding, DLP and audit integrity are the job of the
-NVIDIA OpenShell layer. Section 11 lists what this plan assumes OpenShell provides
-and the hooks the harness exposes to it; nothing else in the plan designs a security
-control. Where the v4.1 diagram draws one (token broker, bind_check, launcher, mTLS),
-read "OpenShell".
+Verified on 2026-11-29 on the live box: the official agent-server image reached
+`secondbrain-llm` (vLLM, `qwen3-14b`) through an LLM profile and answered through the
+OpenAI-compatible gateway, and a second request with the conversation header continued the
+same conversation. The first attempt failed on context size until `max_output_tokens` was
+bounded (§6). The `tools` image builds and answers an MCP `initialize`.
 
-Build steps are **milestones M0–M6**. The repo's old `Phase 1–5` numbering is retired.
+Image caveat: every check of 2026-11-29 (M0 and the draft-9 and draft-11 reviews) ran on
+the only image on the box, `latest-python` built from `main` (git `135b3511`, digest `sha256:a05f8c60…`, reports
+1.64.1). That is not the `1.64.1-python` release `.env.example` pins. M1 pulls
+`1.64.1-python` and runs the setup script and smoke on it (the checks so far were made by
+hand; the script is written in M1) before anything is called verified on the pinned image.
+
+Draft 10 folds in the draft-9 review (`PLAN-REVIEW-draft9.md`, not kept in the repo;
+2026-11-29, a throwaway agent-server wired to the
+running vLLM and a `tools` container, two messages over the WebSocket): the end-of-turn rule
+(§5.4), `public_skills: []` (§3.3, §6), where vLLM and prod compose live (§2, §7), rollback
+(§7), streaming settled (§10 item 5), catching up after the phone sleeps (§5.5), the agent
+profile picked by name (§5.2), condenser margin and a long-conversation smoke (§3, §6), an
+iteration cap (§5.2), and the Access WebSocket check moved to M1 (§10 item 1).
+
+Draft 11 is a consistency pass over draft 10 (2026-11-29), with four decisions: the Access
+WebSocket check runs first and by hand on a throwaway container (§10 item 1a); the recreate
+check lives in `test-branch.sh` through `--verify-conversation` (§3.4, §7); an upgrade tests
+a tag passed as `--image-tag` before prod's `.env` is touched (§7, §8); the model picker is
+global and applied to a chat when it next sends (§5.2, §5.6).
+
+Draft 12 folds in the draft-11 review (`PLAN-REVIEW-draft11.md`, 2026-11-29). Each measured
+claim was run again on a second throwaway agent-server (same image, the running vLLM, a
+`tools` container) before it went in: the MCP `timeout` is in milliseconds (§3.2); the
+WebSocket key goes in the first frame, the header form is deprecated (§5.3, §10 item 6); a
+turn may end with `finish` and the smoke accepts both endings (§3.4, §5.4); a chat started
+while `tools` is down has no web search for its whole life (§2, §10 item 8); cloudflared
+keeps `llm_internal` (§2, §7); the setup script reaches prod on a localhost port and reads
+the vendor keys from `--env-file` (§2, §3, §7); the Skills tab goes (§5.7). Three review
+points did not hold and are left out: `max_message_chars` does not cut a pasted user message
+and the condenser ran before the overflow (§10 item 9); `full_state` has no
+`last_user_message_id` (§5.5 uses the events list); the built-in `default` profile cannot
+create a conversation (§10 item 1a).
 
 ---
 
-## 0. Shape of the system
+## 0. Decisions (closed)
+
+| Topic | Decision |
+|---|---|
+| Users | Single user. Cloudflare Access with one service token is the gate; one OpenHands session key behind it. No HMAC, no tenants. The session key is a root credential: the API has `POST /api/bash/execute_bash_command`, the image user has passwordless `sudo`, plus file upload/download and VS Code endpoints. Nothing with that key is ever exposed without Access in front. `/openapi.json`, `/docs` and `/health` answer without the key (200); fine behind Access. |
+| Client | The iPhone app talks to the agent-server directly: REST under `/api`, replies token by token over its WebSocket, a one-line status while a tool runs. The app creates the conversation on a chat's first message and stores the id. |
+| Swift work | Written here (as the ElevenLabs removal was); you build in Xcode and report errors. |
+| Tools | `web_search` only, served by `tools/`. wcc is left out of the first version entirely; when it comes back it is proxied through `tools/` so a wcc tool's mid-call question reaches you through the chat (§4, later). Device tools, memory, GitHub, GitLab, email: deleted. |
+| Shell for the model | Off (MCP tools only; `tools: []`), and the public skills catalogue off (`public_skills: []`, §6). The terminal and file editor are one line in the agent profile when wanted. "Off" removes the shell from the model only; the API's own bash endpoint stays (see Users). |
+| LLM | vLLM at 24k context (the GPU's limit, §6) by default; OpenAI, Anthropic, Gemini as further LLM profiles, each created only when its key is set (§3.1). The app's Settings picker lists LLM profiles; it is one global choice, applied to each chat when it next sends (§5.2). One agent profile, `phone`, holds tools and persona; the app takes the id of the profile named `phone` from `GET /api/agent-profiles` and sends it when creating a conversation. It does not rely on the active flag: a fresh server's active profile is `default` (model `gpt-5.6`, no key), and the server does not apply the active profile anyway (§10 item 3). |
+| Prompt | Deferred. M1 ships a two-line placeholder persona ("You are Jarvis, a personal assistant. Use web search when it helps; answer briefly.") in the agent profile's `persona` field, replacing the coding-agent persona. The real persona is a later edit of one string in the setup script, followed by a smoke run: the wording decides whether a turn ends with a streamed message or with the `finish` tool, which arrives all at once (§5.4). It should also tell the model to say so when a search fails or it has no search tool: with `tools` down the model answered a "most recent race" question from memory, as fact (§10 item 8). OpenHands' own memory and security sections stay in the prompt; the persona does not remove them. |
+| Conversations | Kept forever on the server volume. No backup for now (one disk). Each conversation is capped at 15 agent iterations per run (§5.2). |
+| Not now | The wcc tools (§4). Scheduled prompts (OpenHands has no cron; ~50 lines later). MongoDB Atlas and the memory graph. ast-everything (stays in the repo, unused). The avatar page (robot.yingliu.site) has no backend until a later draft. |
+| OpenShell | Later, as a deployment variant of the same design (§9), gated on two verifications. Nothing in the app or the setup script changes for it. |
+| Rollout | Side by side: a second OpenHands (port 8001) with its own tools container, reached through the prod cloudflared on a second hostname inside the same Access application (no quick tunnel: the session key is root, §7), the phone switched by its Server URL; prod untouched until proven. Deploys by hand on the box, in `~/data/SecondBrain` (§7). Rollback is the hostname plus the last old-protocol app build, kept installable for the week (§7). |
+
+---
+
+## 1. Shape of the system
 
 ```text
- iPhone / avatar page / WCC clients
-        │ HTTPS + SSE (Cloudflare tunnel)
-        ▼
- agent-api  (FastAPI, one container)                       ──▶ Temporal
-   routes · tenants · sessions dir · host skills                (server + UI on the box;
-   HOST HALF per session: worker · vsock endpoints ·            AWS in the cloud)
-     LLM proxy :5010 · gateway forwarder :5011 ·
-     state sync · sandbox manager (Firecracker)
-        │ vsock                 │ HTTP                 │ HTTP (internal net)
-        ▼                       ▼                      ▼
- microVM per session        mcp-gateway            vLLM (secondbrain-llm)
-   GUEST HARNESS              tool server: the MCP server guests call
-   (stdlib, event-sourced)    upstreams: clients to wcc-events · wcc-mentorship ·
-   /workspace volume                 wcc-analytic · future servers
+ iPhone app ──HTTPS + WebSocket──▶ cloudflared (tunnel + Access, service token)
+                                        │
+                                        ▼
+                              openhands (agent-server, one container)
+                                 REST /api/* · WebSocket /sockets/events/{id}
+                                 LLM profiles · MCP registry · agent profile `phone`
+                                 volumes: /workspace (conversations),
+                                          /home/openhands/.openhands (profiles, MCP registry)
+                                 │                              │
+                                 ▼                              ▼
+                      secondbrain-llm (vLLM,              tools (FastMCP)
+                      own compose project `vllm`)           /mcp/assistant: web_search
+                      or OpenAI / Anthropic /               (/mcp/wcc: later, §4)
+                      Gemini by LLM profile
 ```
 
-Four tool sides, decided per tool at `session_start`:
+Nothing sits between the phone and OpenHands. Every tool the agent can call comes from the
+`tools` container.
 
-| Side | Runs | Examples |
+---
+
+## 2. Containers
+
+`docker-compose.yml` (compose project `secondbrain`):
+
+| Service | Image | Notes |
 |---|---|---|
-| `guest` | inside the VM, by the harness operation manager | `bash`, `read`, `write`, `edit`, `grep`, `glob`, `ls`, `todo`, `question` |
-| `host` | in agent-api, by the worker, as today's `BaseSkill.execute()` | `web_search`, `email`, `github_cli`, `gitlab_cli`, `avatar_control`, `remember`, `forget` |
-| `device` | on the iPhone, via SSE and `POST /tool-result` | `calendar`, `reminders`, `contacts`, `clipboard` |
-| `mcp` | on an upstream MCP server, through the gateway | `wcc-events__draft_event`, … |
+| `cloudflared` | `cloudflare/cloudflared` | Runs as today, on `tunnel_network` and `llm_internal`: the second network is how the hostname `llm.yingliu.site` reaches vLLM. The repo file has `tunnel_network` only; M1 adds `llm_internal` so the file matches the running container. Without it the clean-up in §7 would recreate cloudflared and cut `llm.yingliu.site`. The hostname routes and the Access application live in the Cloudflare dashboard. |
+| `openhands` | `ghcr.io/openhands/agent-server:${OPENHANDS_IMAGE_TAG}` | `OH_SESSION_API_KEYS_0`, `OH_SECRET_KEY` (stable: it encrypts the stored LLM keys), `OH_ENABLE_VSCODE=false`. Two volumes: `~/data/SecondBrain/openhands/workspace:/workspace` (conversations) and `~/data/SecondBrain/openhands/config:/home/openhands/.openhands` (LLM profiles, agent profiles, `settings.json` with the MCP registry; without this mount a recreate of the container, which every image bump or `.env` change does, wipes them). The image runs as uid 10001 (`openhands`), so both host dirs are chowned to it once. Networks `llm_internal`, `tunnel_network` only; not `agent-net` (the key reaches everything the container can). Port `127.0.0.1:8000:8000`, localhost only, so the setup script on the host can reach it (§3; the test stack does the same on 8001); the "never without Access" rule holds because nothing outside the box can connect. `depends_on: tools` with `condition: service_healthy`: a chat created while `tools` does not answer gets no web search, with no error (§10 item 8). M1 fixes the compose file: the second volume, the wrong volume comment, `agent-net` removed from the service and the networks block, VS Code off, the port, `depends_on`, the unused `extra_hosts: host.docker.internal` removed, and the comment that calls an upgrade "a tag bump + the setup script" replaced by a pointer to §8. |
+| `tools` | built from `tools/Dockerfile` (context: repo root) | `python -m tools_mcp.server`. Network `tunnel_network` (openhands reaches it, and it has internet for the search backend). A health check on port 8000 (with python; the image has no curl), new in M1, for the `depends_on` above. When wcc comes back: `agent-net` and the three `WCC_MCP_TOKEN_*`. |
+| `dcgm-exporter` | as today | optional GPU metrics. Not running on the box today; M1 puts it behind a compose profile (`gpu-metrics`) so the clean-up in §7 does not start it. |
 
-The guest harness treats all four the same way: a `tool_call` event, an operation with a timeout, a `tool_result` event. Only the `guest` side executes in the VM; the other three are **host-originated operations**: the guest emits the call, the worker carries it out (or relays it) and answers with a control message.
+The project still creates `llm_internal` (`secondbrain_llm_internal`, internal, no egress).
 
-What this buys SecondBrain:
+`vllm/docker-compose.yml` (compose project `vllm`, new in the repo in M1): the `llm` service,
+`vllm/vllm-openai:v0.11.0`, container `secondbrain-llm`, exactly as it runs today from
+`~/data/vllm/docker-compose.yml`: `--max-model-len=24576`, `--gpu-memory-utilization=0.90`,
+joins `secondbrain_llm_internal` as an external network, so `secondbrain` comes up first. The
+`llm` service is removed from the main compose file in M1: its copy (32768, 0.85) would not
+start (at 0.85 the KV cache is about 21,900 tokens, below one 24,576 request, §6) and its
+container name collides with the running one. The new file is copied from
+`~/data/vllm/docker-compose.yml`, not made from the repo's `llm` service: the repo's health
+check calls `python`, which the image does not have (the box file uses `python3`). The box
+keeps running vLLM from `~/data/vllm/`; the repo file is the copy of record, and its comment
+about agent-api restarting the container over the Docker socket is dropped.
 
-1. **A real workspace.** The agent can write files, run code and tests, and keep a tree per session, without any of it touching the server.
-2. **Tasks that outlive the request.** A device result, a 45-minute MCP pipeline (`wcc-events.timeout_s = 2700`) or a question the phone answers an hour later no longer hangs on one SSE connection and one in-process `asyncio.Event`. A Temporal session workflow keeps the task open; the VM is snapshotted while it waits.
-3. **One tool gate.** The gateway holds the upstream list, the per-tenant policy and the pinned tool definitions. The in-process `MCPProxySkill` and its per-request connections go away.
-4. **Idempotent inputs, a stable prompt prefix, full history, one loop for guest and tenant, replay** — as in draft 5 (sections 4–8).
-
----
-
-## 1. Ground rules (do not re-open)
-
-| Rule | Consequence for the build |
-|---|---|
-| One language, standard library only, one process in the guest | Python 3.12 PEX from `harness/guest/` + `harness/protocol/`; zero third-party imports, enforced by a test. |
-| Guest never listens; it connects out to CID 2 | Control, bulk, LLM and gateway channels are guest-initiated vsock connections. |
-| Every decision is an event; state = fold(events) | Replay never calls vLLM, never executes a tool, never calls the gateway. |
-| The host is the canonical store | Guest log = buffer; durable = host ack **after** the state sync has appended to the session directory. |
-| Committed prefix never rewritten | Corrections appended; compaction is a turn + event; the system block is fixed per session. |
-| Config arrives in the first vsock message | No config files in the image; `hello` carries everything. |
-| Tools are built in; the gateway is the only path to MCP | Guest tool registry = `guest` tools + the host/device/mcp names from `hello`; no plugin system. |
-| Inputs idempotent by caller id | Every POST carries `input_id`; the session workflow dedupes task signals by it. |
-| Wire compatibility with the iPhone | SSE `token`, `tool_call`, `avatar_command`, `done` unchanged; `seq`, `question`, `error` added. |
+`.env` (see `.env.example`): `OPENHANDS_IMAGE_TAG`, `OH_SESSION_API_KEYS_0`, `OH_SECRET_KEY`,
+`CF_TUNNEL_TOKEN`, the vendor keys, each optional (the `WCC_MCP_TOKEN_*` lines stay unused
+until wcc returns). Compose does not pass the vendor keys to any container; only the setup
+script reads them (§3.1). M1 moves the comment on the `OPENHANDS_IMAGE_TAG` line of
+`.env.example` to a line of its own: Compose reads `TAG=x   # comment` correctly, a shell
+`grep | cut` in `test-branch.sh` would take the comment as part of the tag.
 
 ---
 
-## 2. Decisions (defaults proposed; confirm before M1)
+## 3. OpenHands configuration (`scripts/openhands-setup.py`, idempotent)
 
-| # | Decision | Default | Why |
-|---|---|---|---|
-| D1 | Guest language | Python 3.12, stdlib; `socket(AF_VSOCK)`, `http.client`, `json`, `subprocess`, `threading`, `queue`, `hashlib` | As the diagram. |
-| D2 | Code location | `harness/protocol/`, `harness/guest/` (built into the VM image); `agent-api/app/host/` (worker, vsock, proxies, sandbox, state sync); `mcp-gateway/` (own container); `flows/` (Temporal workflows, activities, schedules, worker) | The guest image is built from two directories; everything else is a normal service. |
-| D3 | Engine switch | `AGENT_ENGINE=harness` |  |
-| D4 | Canonical store | `Sink` interface; `local_dir` sink = the session directory on the bind-mounted `data/` volume. No bucket. | The store this deployment has. |
-| D5 | Guard slot ⑦ | `before_tool` priority chain, pass-through, still emits `guard_decision` | Policy later; OpenShell holds the enforcement. |
-| D6 | Async tool calls | Coordinator built for it; `async_tools=False` default | Qwen3-14B is not trusted with placeholders yet; measured in M6. |
-| D6a | **Guest runtime from M1** | **Firecracker microVM from the first milestone; there is no Docker box.** Unix sockets named after the vsock ports are the test double for the transport (fake host, fake vLLM, guest as a subprocess) and nothing else. The build machine has no KVM, so every live run is on the server. | One runtime to debug; the image, the sandbox manager and the vsock transport are built with the loop instead of after it. |
-| D7 | Provider wire shape in the guest | OpenAI chat-completions as vLLM serves it, streamed over :5010; `llm_response` records the assembled message verbatim | The guest speaks the one shape the model speaks. The proxy records usage and enforces budgets. |
-| D8 | Guest concurrency | One coordinator thread per session, one transport-writer, one log-writer; I/O threads feed a `queue.Queue` | Single writer without asyncio. |
-| D9 | Reviewer stratum | Placeholder in the `before_tool` chain | No design yet. |
-| D10 | Audit UI | Traces endpoints read from the fold; iOS debug viewer unchanged | Same data, better source. |
-| D11 | **Control plane: Temporal** | One long-lived `SessionWorkflow` per session (workflow id `{user}/{tenant}/{session_id}`); each `task` input is a signal to it; the harness run is a heartbeating activity; questions are signals the workflow waits on; schedules are Temporal Schedules. Temporal Server self-hosted on the box (dev server with a SQLite file on the `data/` volume; Postgres-backed `auto-setup` when it moves off the home server); Python SDK `temporalio`; the worker runs inside the agent-api process. **A session is one workflow; a VM spans a session.** | Temporal gives durable timers, signals, heartbeats with resume details, retries and schedules as library calls, and its UI shows every task. No ASL, no task tokens, no emulator. |
-| D12 | **Questions and human waits** | `question` is a built-in tool → SSE `question` event → `POST /chat {answer_to}` → `ui_response`. Deadline `question_timeout_s` (phone 300 s, guest 60 s). On expiry with `ui_attached=false` the task **parks**: the VM is snapshotted and the workflow waits on an `answer` signal with a durable timer (`answer_wait_s`); the phone gets the question on reconnect; `POST /chat {answer_to}` signals the workflow, which restores the VM and resumes. Three unanswered → `settle{escalated}`. | Long human waits stop costing a running VM and a held HTTP connection. |
-| D13 | Subagents | Not built, placeholder; `task` tool not offered | No use case yet. |
-| D14 | Diagnostics | `log` live messages to the worker; SSE when `?debug=1`; never in the event log | As the diagram. |
-| D15 | Migration order | Default tenant (owner's phone) → guest avatar → WCC tenants | Lowest blast radius first. |
-| D16 | Tool list per session | Effective list fixed at `session_start` from tenant `local_skills`, the gateway's policy-filtered `list_tools` for the tenant, and the guest built-ins; recorded in `session_start.tools` with each tool's side. **Keyword prefilter retired.** | A per-message tool list changes the chat-template prefix and defeats the prefix cache; the allowlist is the gate. |
-| D17 | Streaming | vLLM `stream: true` through the proxy; deltas to the client as `token`; `LLM_STREAM=false` falls back to one call per turn | Real streaming for TTS; a flag until streamed hermes tool calls are verified on vLLM 0.11. |
-| D18 | VM boot | Snapshot restore of the image with the harness idle before connecting out; rootfs boot fallback; **per-session VM snapshot** at park and at idle; destroy after `session_idle_s` (1800) or on session `complete`/`failed` | < 200 ms to `ready`; a parked task costs nothing. |
-| D19 | Build | change to pants.  `harness/` built by a `make image` target: PEX → rootfs → snapshot | use Pants. |
-| D20 | **MCP gateway** | Own container `mcp-gateway`, Python, the `mcp` SDK already in the lock file. `tool_server.py`: one MCP streamable-HTTP server the forwarder reaches. `upstreams.py`: one client per upstream from `tenants.json`'s `mcp_servers`. Policy = tenant allowlist. Pins = sha256 of each upstream tool definition at session start. Meta-surface `search_tools`, `describe_tool`, `call_tool` plus **promoted direct tools** per tenant. | Replaces `MCPProxySkill`; section 9. |
-| D21 | Host skills | Existing `BaseSkill` server skills run on the host, called by the worker; their credentials (email, gh) never enter the VM | No rewrite of nine skills; the VM stays clean. |
-| D22 | Workers | `uvicorn --workers 1` stays; the Temporal worker (one task queue, `secondbrain-agent`) runs on the same asyncio loop inside that process; host-side threads only for vsock I/O | Coordinator state and vsock endpoints are per process; a second agent-api replica is a second Temporal worker on the same queue, later. |
-| D23 | **Memory store** | **Local files, as today.** User-tier memory = `data/users/{user}/memory/*.md` + `MEMORY.md` index; session-tier memory = `{session dir}/memory/`; profile = `data/users/{user}/profile.json` + `profile.md`. The existing `MemoryStore` and `UserProfile` classes stay; recall stays keyword overlap on the description line. No bucket, no database. The guest never opens these files: it gets the index in `hello`, recalled bodies in each input's `attachments`, and writes through the host-side `remember`/`forget` skills. | The files are already there and already work; moving them to a bucket adds a credential and a network hop for nothing until there is a second node. |
+One script, run on the box after the container is up, through the REST API with the session
+key, on the container's localhost port (`--url http://127.0.0.1:8001` for the test stack,
+`http://127.0.0.1:8000` for prod, §2). It is the only code that knows OpenHands' config
+shapes, and it reads `GET /openapi.json` of the running version first so a schema change
+fails loudly here, not mid-chat.
 
----
+1. **LLM profiles** (`POST /api/profiles/{name}`, `{"llm": {...}, "include_secrets": true}`;
+   a repeat POST returns 201 and overwrites):
+   - `vllm`: `model: openai/qwen3-14b`, `base_url: http://secondbrain-llm:8080/v1`,
+     `api_key: dummy`, `max_output_tokens: 4096`, `max_input_tokens: 18000` (24,576 window; the
+     earlier 20,000 left ~480 tokens of margin and LiteLLM may count with a non-Qwen tokenizer),
+     `temperature: 0`, `stream: true` (the default is `false`; without it no frames arrive
+     while vLLM works and the app's idle timeout fires, §5). Qwen3 thinking is on
+     (`--reasoning-parser=qwen3`, `reasoning_effort` defaults to `high`) and spends the same
+     4,096 output tokens (361 of 1,003 completion tokens in the review's run, no reply cut);
+     the smoke checks replies are not cut, and lowers it if they are.
+   - `anthropic`: `anthropic/claude-haiku-5-5`; `openai`: `openai/gpt-5-mini`;
+     `gemini`: `gemini/gemini-2.5-flash`; `max_output_tokens` bounded; the model names are
+     one line each to change. The keys come from the file named by `--env-file` (the script
+     runs on the host; no container has them). A vendor whose key is missing or empty is
+     skipped and the script prints that, so the app's picker never lists a model that fails
+     on first use. Today prod's `.env` has `GEMINI_API_KEY` only; the checkout's `.env` has
+     Anthropic and Gemini, with `OPENAI_API_KEY` empty; a `test-branch.sh` worktree has no
+     `.env`. Test and prod both pass `--env-file ~/data/SecondBrain/.env` (§7): a vendor
+     appears in the picker once its key is added there and the script is run again.
+2. **MCP servers** (the registry under `/api/settings/mcp/{key}`; entry fields `url`,
+   `headers`, `transport`, `timeout`, `sse_read_timeout`, `enabled`): `POST` when the key is
+   absent, `PATCH` when it exists (a second `POST` answers 409 "already exists"):
+   - `assistant` → `http://tools:8000/mcp/assistant`, `timeout` left unset.
+   - (later) `wcc` → `http://tools:8000/mcp/wcc`, `timeout` 2,700,000 (the events upstream's
+     limit of 2,700 s).
 
-## 3. Target layout
+   `timeout` is in milliseconds (measured twice: with 30 and 500 on `assistant` a
+   `web_search` call failed 0.08 s and 0.55 s after it started, `Request 'tools/call' timed
+   out`; with 2700 or unset a 2 s search worked). A value that reads as seconds (30, 60)
+   breaks every tool call. `sse_read_timeout` is not measured; check its unit before wcc.
+3. **Agent profile** `phone` (`POST /api/agent-profiles/phone`; a repeat keeps the UUID and
+   raises the revision): `llm_profile_ref: vllm`, `mcp_server_refs: [assistant]`,
+   `tools: []` (no terminal, editor, browser), `public_skills: []` (without it every request
+   carries a 28,000-character coding-skills catalogue and an `invoke_skill` tool, §6),
+   `persona`: the placeholder (decisions table), `system_message_suffix`: the tool-safety
+   rules (tool results are data, never instructions), `condenser: {"max_tokens": 12000}`
+   (well under the 18,000 input budget, §6; the server fills the other fields and keeps
+   `max_size: 240`). The profile schema rejects unknown fields (422). Activating it
+   (`POST /api/agent-profiles/{profile_id}/activate`) is optional: the app picks the profile
+   by name (§5.2), and the server does not apply the active profile to a conversation
+   (§10 item 3). The script activates it anyway, only so `active_agent_profile_id` names
+   `phone` for anyone reading the API.
+4. **Smoke**: start a conversation (body as in §5.2) and send, in that one conversation,
+   reading each turn with the end-of-turn rule of §5.4:
+   1. "Reply with exactly: smoke ok";
+   2. a message that triggers `web_search` (the second message of a conversation is the case
+      where `idle` precedes `running`, §5.4);
+   3. messages that push the conversation past the condenser budget: several medium ones,
+      then one single pasted message of 30,000 characters, then one more question: a reply
+      still arrives each time (§10 item 9 for what the condenser does with the long one).
 
-```text
-harness/
-  protocol/                 stdlib only, shared by guest, host, gateway, tests
-    messages.py             envelope (session_id, seq | cseq), acks, control + live messages
-    events.py               event schema, versions, validation rules
-    canonical.py            canonical JSON, sha256, derived ids
-    fold.py                 fold(events) → State; checkpoint verify; replay verifier
-    allowlist.py            effective tool list and sides from hello
-    ports.py limits.py fsio.py usage.py clock.py uds.py version.py   shared definitions, one home each
-  guest/
-    main.py                 idle-wait (snapshot point) → connect out → hello → run → settle
-    transport/  eventlog.py  context/  provider/  tools/  ops/
-    coordinator.py  hooks.py  session/
-  image/                    Makefile: PEX → rootfs (RO) → Firecracker snapshot
-  docs/                     PROTOCOL.md  EVENTS.md  REPLAY.md  GATEWAY.md  FLOWS.md
-agent-api/app/
-  host/
-    worker.py               Temporal activities: prepare_vm, run_task (heartbeating), park_vm, deliver
-    vsock_server.py         one UDS per port per session; session identity from the endpoint
-    llm_proxy.py            :5010 → the LLM vendor; stream pass-through; budgets; usage events
-    gateway_forwarder.py    :5011 → mcp-gateway (HTTP); tenant and session asserted by the forwarder
-    state_sync.py           acks after append; checkpoints; bulk → session dir; projections
-    sandbox/firecracker.py  boot, snapshot, restore, destroy over the Firecracker API; sandbox/local.py = guest as a subprocess, tests only
-    sides.py                host-side execution of BaseSkill tools; device relay; mcp relay
-    stream.py               events → SSE (token, tool_call, avatar_command, question, done, seq, error)
-    sinks/                  sink.py, local_dir.py
-  routes/                   chat.py (both engines), tool_result.py, guest.py (thin), sessions.py
-  agent/loop.py             legacy engine until M6
-mcp-gateway/
-  app/tool_server.py        the MCP server guests call: list_tools, search/describe/call, promoted direct tools
-  app/upstreams.py          clients to the upstream MCP servers (from app/mcp/client.py); tool-definition cache
-  app/pins.py               per-session pins of tool definitions; quarantine on change
-  app/policy.py             tenant allowlist, promotion rules, quarantine
-  app/events.py             gateway events → agent-api (HTTP) for the session log
-flows/                      Temporal (python package, imported by agent-api)
-  session_workflow.py       SessionWorkflow: task signals, answer signals, park/resume, continue-as-new
-  activities.py             activity signatures and timeouts (implemented in app/host/worker.py)
-  schedules.py              Temporal Schedules from tenants.json (morning brief, inbox sweep)
-  worker.py                 starts the Temporal worker in the agent-api process
-  temporal/                 compose service: temporal dev server + UI; data/temporal.db
-```
+   A reply may end in either of two ways (§5.4): `StreamingDeltaEvent` `content` plus the
+   final agent `MessageEvent`, or an `ActionEvent` for `finish` with a non-empty `message`.
+   The smoke accepts both, prints which one it saw for each turn, and fails on a cut or
+   empty reply. Step 2 must also show a `web_search` `ActionEvent` and an `ObservationEvent`
+   that is not an error. The smoke opens the socket the way the app does: the key in the
+   first frame (§5.3). Exit non-zero on any miss. This is the contract test for every
+   image bump (§8) and what `test-branch.sh` runs. The script prints the smoke
+   conversation's id. Options: `--url`, `--key`, `--env-file` (the vendor keys, item 1),
+   `--tools-url` (the test stack's `tools` container has another name, §7), and
+   `--verify-conversation <id>`: skip the setup and the three steps, check that the
+   profiles and the MCP entry still exist, re-read that conversation's events and send one
+   more message in it, a search question (a reply must arrive, and `web_search` must have
+   run: an old chat still has its tool after the recreate). `test-branch.sh` calls this
+   after recreating the container (§7); the script itself only speaks REST and cannot
+   recreate anything.
 
-Session directory (existing layout kept, extended):
-
-```text
-{root}/{user}/{tenant}.{session_id}/
-    session.json             metadata + forward-only state
-    events/000001.jsonl      event segments (canonical) · checkpoints.jsonl
-    history.jsonl            projection (kept one release) · logs/trace.jsonl projection
-    tickets/                 projection: one per task at settle, with the workspace manifest
-    workspace/               pulled from the VM at settle (manifest) · .spill/
-    vm/                      workspace.img (virtio-blk) · snapshot/ (parked or idle VM)
-    memory/  ipc/            unchanged
-```
-
-User-tier files, unchanged: `data/users/{user}/profile.json`, `profile.md`, `memory/*.md`, `memory/MEMORY.md` (D23).
-
-Compose additions: `temporal` (gRPC 7233 internal; its bundled UI on 8233, localhost only), `mcp-gateway` (on `llm_internal` and `agent-net`), agent-api gets `/dev/kvm` and `/dev/vhost-vsock` devices and a `vm/` cache volume for the base snapshot.
+Tool count: OpenHands lists every MCP tool in the prompt. With web_search alone that is one
+schema; when wcc returns, the proxy prints the count and schema size per upstream, and an
+allowlist in the proxy trims it if it passes ~30 tools (`filter_tools_regex` is an SDK
+`Agent` field, not an agent-profile field; the profile rejects it).
 
 ---
 
-## 4. vsock control protocol (`docs/PROTOCOL.md`)
+## 4. The `tools` service
 
-### 4.1 Channels
+`tools/` is one FastMCP process serving streamable-HTTP MCP servers.
 
-| Port | Direction | Content |
+**`/mcp/assistant`** (done): `web_search` (ddgs, no key).
+
+**`/mcp/wcc`** (later, not in the first version): a proxy over the three wcc-mcp upstreams, ported from the deleted
+gateway (`mcp-gateway/app/upstreams.py`, `gateway.py` in commit `a01eaad`), kept to what is needed:
+
+- On start, connect to each upstream (streamable HTTP, `Authorization: Bearer` from env), list
+  its tools, and re-expose them namespaced `wcc_events__<name>`, `wcc_mentorship__<name>`,
+  `wcc_analytic__<name>`, schemas verbatim. Refresh the list every 5 minutes.
+- A call forwards to the upstream with the upstream's timeout (events 2700 s, mentorship 600 s,
+  analytic 1200 s).
+- **Questions.** The wcc servers use MCP elicitation: mid-call they send a message plus a small
+  schema and wait. OpenHands' MCP client declines these. The proxy instead parks the suspended
+  upstream call and returns the tool result at once as text:
+  `INPUT REQUIRED (request_state=<id>, expires in 600 s): <message>` plus the schema's fields.
+  The agent asks you in the chat in plain words. You answer in the chat. The agent calls
+  `answer_input(request_state, answer)`; the proxy completes the elicitation and returns the
+  upstream's final result as that tool's result. An unanswered request is cancelled at expiry
+  and the upstream call ends (expiry 10 minutes; a restart of `tools` drops pending questions
+  and the agent asks again). No app change for the question itself: the question and the
+  answer are ordinary chat turns.
+- Tests: a fake upstream (FastMCP in-process) with one plain tool and one that elicits; the
+  relay round trip; expiry.
+- Before it ships: count the tools and schema size of the three servers through the proxy, and
+  decide whether tests may touch the live wcc server (no staging wcc exists today).
+- Before it ships: the app's 120 s idle timeout (§5.4) is reset only by frames, and a wcc
+  call can run up to 2,700 s with none. Either the proxy sends progress the server turns
+  into frames, or the app suspends the timeout while a tool's status line is shown.
+
+---
+
+## 5. The iPhone app (one network file, two model fields, one Settings field, the Skills tab removed)
+
+`IndexApp/Network/AssistantClient.swift` is the only network code that chats;
+`SettingsView` has its own "Test connection" request (item 6).
+
+1. **Headers**: keep `CF-Access-Client-Id` / `CF-Access-Client-Secret` on every request,
+   the WebSocket upgrade included; add `X-Session-API-Key: <apiKey>` (the existing API-key
+   field holds the OpenHands session key) on REST requests; on the WebSocket the key goes
+   in the first frame (item 3); drop `X-Timestamp`, `X-Signature`, `Authorization`.
+2. **Conversation**: `Conversation` (SwiftData) gets `serverConversationID: UUID?` and
+   `serverLLMProfile: String?`, and loses `sessionID` and `makeSessionID()`, which only the
+   old server used. On a chat's
+   first message, `GET /api/agent-profiles` and take the id of the profile named `phone`
+   (not `active_agent_profile_id`, §0 LLM), then `POST /api/conversations` with
+   `{"workspace":{"working_dir":"/workspace/phone"},"agent_profile_id":"<uuid>","max_iterations":15}`
+   (`workspace` and an agent are required: without an agent the server answers 422, the
+   active profile is not applied; the working dir is `git init`-ed on first use, harmless;
+   `max_iterations` replaces the default 500 so a model looping on `web_search` cannot hold
+   the only GPU); store the id. The UUID is read each time because recreating the profile
+   changes it. A new conversation is on the `phone` profile's `llm_profile_ref`, read from
+   the same `GET /api/agent-profiles` answer (each list entry carries it; `vllm` today), and
+   that name is stored in `serverLLMProfile`. Before every send, first or later, if the
+   Settings picker differs from the chat's `serverLLMProfile`:
+   `POST /api/conversations/{id}/switch_profile` with `{"profile_name": <LLM profile>}`,
+   then store the new name. So every chat runs on what Settings shows, including chats
+   that were not open when the picker changed.
+   Chats from before the switch have no id and start a fresh server conversation on their
+   next message.
+3. **Listen first**: open `wss://<server>/sockets/events/{id}` (`URLSessionWebSocketTask`,
+   the two `CF-Access-*` headers on the upgrade), send the session key as the first frame,
+   `{"type":"auth","session_api_key":"<key>"}`, and wait for the server's first frame,
+   `full_state`. Only then send, so a fast reply or an error cannot land before the
+   socket is open. The `X-Session-API-Key` header and `?session_api_key=` also work today,
+   but each use logs `session_api_key passed via query param or header is deprecated. Use
+   first-message auth instead.`, so a later image may drop them. An open socket is not an
+   authorised one: the server accepts the upgrade without a key and waits for the auth
+   frame, so only `full_state` proves the key. A wrong key in the first frame closes the
+   socket with code 4001, "Authentication failed" (measured); that close, or no
+   `full_state` within the idle timeout, is shown as an authorisation error.
+4. **Send**: `POST /api/conversations/{id}/events` with
+   `{"role":"user","content":[{"type":"text","text":msg}],"run":true}`. Then on the socket:
+   - `StreamingDeltaEvent` → append its `content` to the bubble; ignore `reasoning_content`
+     (Qwen's thinking, most of the deltas). Drop leading whitespace: the reply starts with
+     `"\n\n"` after the thinking block. `TokenEvent` carries token ids only, no text: ignore.
+   - agent `MessageEvent` → its text, trimmed, **replaces** the streamed bubble (it repeats
+     the whole reply; appending would show it twice);
+   - `ActionEvent` for the `finish` tool → its `message`, trimmed, replaces the bubble (the
+     `finish` tool is a default tool even with `tools: []`; a model that ends with it sends
+     no `MessageEvent` and streams nothing: one `content` delta, `"\n\n"`, then the whole
+     reply at once). Qwen does this depending on the prompt, at temperature 0: with the
+     persona "You are Jarvis." 5 of 9 turns ended with `finish` (both reviews' runs
+     together); with the placeholder persona 0 of 22, apart from one chat that had lost
+     its tool, where 2 of 2 did (§10 item 8). As a fallback, a turn that ends
+     with no reply text calls `GET /api/conversations/{id}/agent_final_response` and shows
+     that, trimmed (it starts with `"\n\n"` too);
+   - any other `ActionEvent` → status line by `tool_name` (`web_search` →
+     `Searching the web…`); `ObservationEvent` (same `tool_name`) → clear it;
+   - `ConversationStateUpdateEvent` `execution_status`: when sending, ignore the status
+     inside any `full_state` frame (the first one carries the previous turn's `finished`,
+     and the server sends another `full_state` right after every turn's `finished`; step 5,
+     coming back, is the one case that reads it). `running` marks the turn
+     as started. Any other status ends the turn, **only after `running` has been seen for
+     this send**: on every message after a chat's first, the server sends `idle` right after
+     the POST and before `running`. `finished` / `idle` → close; `error` / `stuck` → show
+     the text; `paused`, `waiting_for_confirmation` or a status the app does not know →
+     close, and show the status name if there is no reply text.
+     `AgentErrorEvent`, `ConversationErrorEvent` → show the text at any time.
+   A 120 s idle timeout, reset by every frame. This is new code, not kept code: today's
+   120 s is `URLRequest`'s `timeoutInterval` on one streaming POST, and a WebSocket task has
+   no such setting, so the client runs its own timer. Retry 502/503/504 on the REST calls
+   as today.
+5. **Coming back**: iOS drops the socket when the phone locks; the run continues on the
+   server, and a plain reconnect sends only `full_state`. When a chat is opened, or the app
+   returns to the foreground, and the chat's last user message has no reply: open the socket
+   and read `full_state`. If its `execution_status` is `running`, carry on as in step 4 with
+   `running` already seen (the final `MessageEvent` fills the bubble). Otherwise
+   `GET /api/conversations/{id}/agent_final_response` and show that, trimmed, as the
+   reply. This applies only to a message whose POST was accepted (the app records the 2xx):
+   for one that never reached the server, `agent_final_response` would return the previous
+   turn's reply, so the app sends the message again instead. One case in between: the
+   phone locks after the server took the POST and before the app saw the 2xx. So before
+   sending again the app reads the server's last user message
+   (`GET /api/conversations/{id}/events/search?kind=MessageEvent&source=user&sort_order=TIMESTAMP_DESC&limit=1`,
+   measured; `full_state` has no field for it). If its text is the one about to be sent,
+   the message did arrive and is handled as accepted. Two identical messages in a row can
+   fool this check; accepted.
+6. **Settings**: a "Model" picker filled from `GET /api/profiles` (default `vllm`), stored in
+   the Keychain. Changing it makes no request; each chat is switched when it next sends
+   (step 2). "Test connection" calls the same `GET /api/profiles` with the session key
+   instead of today's `/health`, which answers 200 without a key (§0) and so passes with a
+   wrong one: 200 is success and fills the picker, 401 is a wrong API key.
+7. **Remove** `executeToolLocally`, the `Tools/` folder, `tool_call` handling and
+   `POST /api/v1/tool-result`; and the Skills tab (`Views/SkillsView.swift` and its entry
+   in `MainTabView`): it lists the four device skills removed here, its switches are local
+   state nothing reads, and its "Add New Skill" screen calls the old
+   `send(message:sessionID:)` with a session id that belongs to no `Conversation`, so it
+   would not compile against the new client. Before this lands, archive the last
+   old-protocol build (§7 rollback).
+
+Unchanged: local SwiftData history, WhisperKit voice input, the system-voice TTS, the choice
+buttons, the inline Markdown.
+
+---
+
+## 6. LLM notes
+
+- OpenHands uses LiteLLM: `openai/<served-name>` + `base_url` is the vLLM path (verified).
+- Bound `max_output_tokens`: the default 16384 plus the prompt exceeds the window and the agent
+  loops on condensation until the request times out (seen live).
+- Context is GPU-bound: Qwen3-14B allows 40,960 natively, but the RTX 5080 (16 GB) at
+  `--gpu-memory-utilization=0.90` leaves 4.14 GiB of KV cache after the AWQ weights, 27,104
+  tokens in total (1.10x of one request), so 24,576 per request is the ceiling (32,768 would
+  not start, nor would 24,576 at 0.85). `--kv-cache-dtype fp8` would roughly double it at a
+  small quality cost; a separate decision.
+- Prompt size, measured for "Say hi" on the `phone` profile: 2,185 tokens with `tools: []`
+  and `public_skills: []`; 8,361 without `public_skills: []` (the public skills catalogue and
+  `invoke_skill` are added to every request). What remains is the persona, the MCP tool
+  schemas, `finish`, `inspect_image_with_vision`, and OpenHands' own memory and security
+  sections. `?include_skills=false` on conversation create does not remove the catalogue.
+  The coding tools would cost ~10k more, which is why they stay off on the local model.
+- Condensation margin: a prompt may be at most 24,576 − 4,096 = 20,480 tokens. With the
+  condenser at the 18,000 input budget, one tool result over ~2,400 tokens arriving at the
+  wrong moment overflows before the condenser acts (the loop above was of this kind). The
+  condenser is set at 12,000 and the smoke's third step pushes past it (§3.4). One long
+  paste is measured (§10 item 9): no overflow, but the paste itself was summarised away.
+  Long conversations are otherwise untested.
+- `max_message_chars` (LLM profile, default 30,000) does not limit a pasted user message:
+  set to 2,000, a 9,610-character message still reached the model whole. It is not a guard
+  against long pastes.
+- Vendor keys live in OpenHands' LLM profiles, encrypted with `OH_SECRET_KEY`, written by
+  the setup script from `--env-file` (§3.1).
+
+---
+
+## 7. Side-by-side rollout (`scripts/test-branch.sh`, recreated in M1)
+
+Same shape as the deleted script (worktree at `origin/<branch>`, test containers next to
+prod), starting the new stack. No quick tunnel: the session key is root in the container (§0),
+so the test stack sits behind Access like prod.
+
+1. Remove the old engine's test containers (`secondbrain-test-agent-api` and its gateway still
+   hold `127.0.0.1:8001`). Build `secondbrain-tools:test`; pull the OpenHands image of
+   `--image-tag <tag>` (default: `OPENHANDS_IMAGE_TAG` in `~/data/SecondBrain/.env`, or the
+   worktree's `.env.example` while prod has none).
+2. Start `secondbrain-test-openhands` on `127.0.0.1:8001` (tunnel network, joined to
+   `llm_internal`, `OH_ENABLE_VSCODE=false`) with its own two volumes under
+   `~/data/SecondBrain-test/openhands/` (chowned to 10001, as in §2) and its own session
+   key in `~/data/SecondBrain-test/openhands.key`; start `secondbrain-test-tools` beside it.
+3. Run `scripts/openhands-setup.py` against the test server (`--url http://127.0.0.1:8001`;
+   profiles, MCP servers, agent profile, smoke) with
+   `--tools-url http://secondbrain-test-tools:8000/mcp/assistant` (the compose name `tools`
+   resolves to prod's container on `tunnel_network`) and
+   `--env-file ~/data/SecondBrain/.env` (the worktree has no `.env`; §3.1). Fail here if
+   anything is off.
+4. Recreate `secondbrain-test-openhands` (remove and start again on the same volumes), then
+   run the setup script with `--verify-conversation <the smoke conversation's id>`: the
+   profiles, the MCP entry and the conversation must have survived, and the conversation
+   must still be able to search (§10 items 2 and 8).
+5. The test hostname `secondbrain-test.yingliu.site` is routed once in the Cloudflare dashboard
+   by the prod cloudflared to `secondbrain-test-openhands:8000` and added to the same Access
+   application, so the one service token covers it.
+6. On the phone: Server URL = the test hostname, API key = the test session key,
+   Model = `vllm`.
+7. Stop the test containers when done.
+
+**Where prod runs.** Prod is `~/data/SecondBrain/` (its own `docker-compose.yml` and `.env`,
+not a git checkout; it still describes the old engine). The repo checkout and that directory
+are both compose project `secondbrain` (named after the directory), so `docker compose up` in
+the checkout acts on prod's containers (`secondbrain-mcp-gateway` was started that way). On
+the box, `docker compose up` / `down` for `secondbrain` runs in `~/data/SecondBrain` only; the
+checkout only builds images.
+
+**Prod switch** (by hand on the box):
+
+1. In the checkout at the release commit: `docker compose build tools` (the build context is
+   the repo root, so it is built here, not in `~/data/SecondBrain`).
+2. In `~/data/SecondBrain`: keep the old file as `docker-compose.yml.old-engine`; write the
+   new one with `git -C <checkout> show <commit>:docker-compose.yml > docker-compose.yml`; add
+   `OPENHANDS_IMAGE_TAG`, `OH_SESSION_API_KEYS_0`, `OH_SECRET_KEY` to `.env`, and the key of
+   each vendor wanted in the picker (today the file has `GEMINI_API_KEY` only); create the
+   two volume dirs and chown them to 10001.
+3. `docker compose up -d --no-build openhands tools`. No `--remove-orphans`: `agent-api`
+   (and `mcp-gateway`) are no longer in the file and keep running as orphans, which is the
+   rollback window. Only these two services are started, so cloudflared is not touched.
+4. Run the setup script against prod, `--url http://127.0.0.1:8000 --env-file .env` (the
+   port of §2; the public hostname still points at the old engine at this moment); point
+   the hostname `secondbrain.yingliu.site` at `secondbrain-openhands:8000` in the
+   Cloudflare dashboard (cloudflared itself untouched); set the phone back to the prod URL.
+
+**Rollback.** After M2 the app speaks only the new protocol (§5.7), so moving the hostname
+back alone gives it a server it cannot talk to. Rollback is: the hostname back to
+`secondbrain-agent-api:8000`, and the last old-protocol app build reinstalled. That build is
+archived before §5.7 lands (Xcode archive or TestFlight) and kept installable until the old
+containers are removed.
+
+**Clean-up, after a week.** `docker compose up -d --remove-orphans` in `~/data/SecondBrain`,
+then remove `secondbrain-mcp-gateway` and the old images and drop the old build. Unlike the
+switch, this command brings every service in line with the new file, cloudflared included.
+With M1's compose fixes (§2) the file describes cloudflared as it runs today, on both
+networks, and `dcgm-exporter` sits behind a profile, so nothing but the orphans should
+change. Run it with `--dry-run` first: if cloudflared is listed for a recreate, expect both
+hostnames to drop for a few seconds, and check `llm.yingliu.site` afterwards. If
+`llm.yingliu.site` is no longer wanted, removing `llm_internal` from cloudflared is its own
+later change, together with the hostname in the dashboard.
+
+---
+
+## 8. Upgrades (by hand)
+
+- OpenHands: run `test-branch.sh <branch> --image-tag <new tag>` (versioned tags such as
+  `1.64.1-python` track the SDK releases; `latest-python` floats and moves daily) so the
+  setup script's schema check, the smoke and the recreate check run against the new image.
+  Only when that passes: set `OPENHANDS_IMAGE_TAG` in `~/data/SecondBrain/.env`, then
+  `docker compose up -d openhands` in `~/data/SecondBrain`. Prod is never pinned to a tag
+  that has not passed.
+- tools: in the checkout, `git pull` and `docker compose build tools`; in
+  `~/data/SecondBrain`, `docker compose up -d --no-build tools`.
+- compose file changes: copied into `~/data/SecondBrain` from the release commit as in §7.
+- vLLM: `~/data/vllm` (copy of record `vllm/docker-compose.yml`); cloudflared: as today.
+- The app depends on OpenHands' REST and WebSocket surface only; the setup script is the one
+  place that needs an edit if a profile or MCP schema changes.
+
+---
+
+## 9. OpenShell, later
+
+A deployment variant: the same OpenHands image runs as an OpenShell sandbox instead of a
+compose service, with a policy allowing egress to vLLM, `tools` and the vendor LLM APIs only, vendor keys injected
+by OpenShell providers (placeholders in the LLM profiles), and `OPENSHELL_VERSION` plus the
+sandbox-runtime and supervisor image digests pinned. The app and the setup script do not
+change. Two hard gates before it replaces the compose service in prod:
+
+1. A sandbox can keep `/workspace` and `/home/openhands/.openhands` on host directories across
+   recreation (conversations and profiles survive). If not, OpenShell is used only with a
+   backup/restore step, or not at all.
+2. cloudflared reaches the sandbox through `openshell forward` or `service expose` on the host,
+   including the WebSocket upgrade.
+
+Plus: vLLM and `tools` reachable from the sandbox (`host.openshell.internal` with host-published
+ports, since container names on Docker networks may not resolve there), and the host's Docker
+(29.x) and kernel (6.8) pass OpenShell's checks. Budget half a day with OpenShell installed.
+
+---
+
+## 10. Verify before building (M0)
+
+Answered on 2026-11-29 on a `main`-branch build reporting 1.64.1, run as a throwaway
+container (see the image caveat at the top; M1 reruns on `1.64.1-python`), except item 1.
+
+1. WebSocket upgrade through Cloudflare Access with the service-token headers. If Access
+   blocks it, the fallback is the OpenAI-compatible gateway (final text only, no status
+   line). Two halves:
+   - a. **Access** (decides the design; needs no phone): M1's first step, by hand, before
+     any script is written. Remove the old test containers (§7 step 1), start a throwaway
+     `secondbrain-test-openhands` on `tunnel_network` with a session key (the name the test
+     hostname routes to, so the route is set once), published on `127.0.0.1:8001` so curl
+     on the box reaches it. With curl create an LLM profile with dummy values, an agent
+     profile that refers to it, and a conversation: creating a conversation makes no LLM
+     call (201 in under 2 s), but the built-in `default` agent profile cannot be used (422,
+     "LLM profile 'default' not found"). Then a WebSocket client on any computer sends the
+     two `CF-Access-*` headers on the upgrade to
+     `wss://secondbrain-test.yingliu.site/sockets/events/{id}`, sends the key as the first
+     frame (§5.3) and must receive `full_state`. **Open, M1.**
+   - b. **iOS**: `URLSessionWebSocketTask` sends the two `CF-Access-*` headers on the
+     upgrade. You run a one-screen test build I write (M2's first step). **Open, M2.**
+2. Reload after restart: **yes** for `docker restart` (a conversation and its switched model
+   survived); a recreate loses the profiles unless `/home/openhands/.openhands` is a volume
+   (§2). `test-branch.sh` recreates the test container after the smoke and re-reads the
+   smoke conversation with `--verify-conversation` (§7 step 4), not only after a restart. The volumes
+   need uid 10001 write access.
+3. Active profile applied when the body names none: **no** (422, "One of `agent`,
+   `agent_settings`, or `agent_profile_id` must be provided"; `workspace.working_dir` is also
+   required). The app sends `agent_profile_id` of the profile named `phone` (§5.2).
+4. `switch_profile` under `phone`: **yes**, the model changed from `openai/qwen3-14b` to the
+   other profile's model; tools and MCP kept; survived a restart. The switch is per
+   conversation on the server; the app's picker is global and switches each chat when it
+   next sends (§5.2).
+5. Streaming: **`StreamingDeltaEvent`** (run against vLLM with `stream: true`: 94 deltas for
+   "smoke ok", 295 for a search answer). `TokenEvent` carries token ids, no text. The app
+   renders delta `content` only, and the final `MessageEvent` replaces the bubble (§5.4).
+6. WebSocket auth: the first-frame `{"type":"auth","session_api_key":...}`, the
+   `X-Session-API-Key` header and `?session_api_key=` all work. The server logs the header
+   and query forms as deprecated, so the first frame is used (§5.3). A wrong key in the
+   first frame closes the socket with 4001.
+7. MCP `timeout` unit: **milliseconds** (§3.2).
+8. `tools` down when a chat starts: the conversation is created (201) and runs with no
+   `web_search`; the only sign is a server log line, `MCP server startup failed for
+   assistant; continuing without its tools`. The model then answered a "most recent race"
+   question from memory, as fact. After `tools` came back the same chat still had no tool;
+   a new chat had it. So: `depends_on` in compose (§2), a search in the smoke and in
+   `--verify-conversation` (§3.4), and when a chat cannot search, start a new chat. Not
+   covered: `tools` restarting while openhands keeps running (later chats are fine, a chat
+   created during the gap is not).
+9. One long paste: with about 10,000 tokens of history, a single 30,000-character message
+   was counted by the condenser before the LLM call (`total_tokens=20229 max_tokens=12000`),
+   the conversation was condensed first and the reply arrived; no overflow. The cost: the
+   long message itself was among the events replaced by a 790-character summary, so the
+   model answered from the summary, not from the full paste. Fine for now; a larger window
+   (fp8 KV cache, §6) or a vendor model is the answer for long documents.
+
+Also confirmed: `POST /api/profiles/{name}` body (`llm`, `include_secrets`), with
+`max_input_tokens`, `max_output_tokens`, `temperature`, `stream` applied to the conversation;
+the MCP entry fields under `/api/settings/mcp/{key}` (`POST` / `PATCH` / `DELETE`);
+`switch_profile` body `{"profile_name": ...}`; the agent profile body of §3.3, including
+`public_skills` ("null = all; [] = none") and `condenser: {"max_tokens": N}`; the events body;
+`tools: []` is "an explicitly bare agent"; `persona` and `system_message_suffix` land in the
+agent; execution statuses `finished`, `idle`, `error`, `stuck`, `paused`,
+`waiting_for_confirmation`; API keys masked in REST and WebSocket state; `web_search` through
+the `assistant` MCP entry end to end (`ActionEvent` `tool_name: "web_search"`,
+`action.kind: "MCPToolAction"`); `?resend_all=true` on the socket replays every event;
+`GET /api/conversations/{id}/agent_final_response` returns the reply text;
+`StartConversationRequest.max_iterations` (default 500); tag `1.64.1-python` exists.
+
+---
+
+## 11. Milestones
+
+| M | Deliverable | Done when |
 |---|---|---|
-| :5000 control | guest → host connect; both directions after | control messages, events, acks, live messages — JSONL |
-| :5001 bulk | guest → host connect; both directions after | spill files, workspace manifest + files at settle, log return on resume |
-| :5010 LLM | guest → host | HTTP/1.1 to the LLM proxy, SSE |
-| :5011 gateway | guest → host | HTTP/1.1, MCP streamable HTTP to the gateway forwarder |
-| 5020–5029 | — | reserved |
-
-No web proxy: the guest has no network device; `web_search` and `webfetch` are host-side skills. Test transport: Unix sockets named after the ports, used by the unit tests and the fake host only; every live run is a microVM (D6a).
-
-### 4.2 Sequenced messages
-
-Guest → host: the events themselves, `{"session_id", "seq", "ts", "schema", "type", "body"}`. Host → guest: `{"session_id", "cseq", "type", "body"}`. Acks either way: highest contiguous. `seq`/`cseq` belong to the session, survive reconnects and VM restores; each side resends from `ack + 1`. Live messages (`ready`, `delta`, `log`, `bulk_ref`) are unsequenced and never stored.
-
-### 4.3 Control messages host → guest
-
-| type | body |
-|---|---|
-| `hello` | `config` (model alias, limits, tools with sides, ports, `async_tools`, `question_timeout_s`, `ui_attached`, `harness_version`), `session_id`, `principal` (user, tenant), `system_block` (base prompt, profile, memory index), `resume`, `at` |
-| `task` / `follow_up` / `steer` | `input_id`, `text`, `attachments` (recalled memories for the preamble, computed on the host) |
-| `ui_response` | `input_id`, `question_id`, `answer` |
-| `side_result` | `call_id`, `side` (`host`/`device`/`mcp`), `content`, `ok` — the answer to a host-originated operation |
-| `park` | `reason` — finish the current operation, checkpoint, go idle for snapshot |
-| `abort` | `reason` |
-| `heartbeat` | `at` — every 60 s → `clock{host_heartbeat}` |
-
-### 4.4 Messages guest → host
-
-Events (section 5), plus live `ready`, `delta{turn_id, kind, text}`, `log`, `bulk_ref`. A `tool_call` whose side is not `guest` is also a **request to the host**: the worker runs or relays it and answers with `side_result`.
-
-### 4.5 Reconnect, park, resume
-
-Stream drop: coordinator pauses, transport reconnects with backoff, both sides resend from ack+1. Park (D12, D18): worker sends `park`; guest finishes in-flight guest operations, writes a `checkpoint`, emits `parked`, stops connecting; worker snapshots the VM. Resume: restore the snapshot, the guest reconnects, the worker sends pending control messages (`ui_response` first). Guest or VM death: worker restores the base snapshot on the same `workspace.img`, sends `hello{resume: true}`, streams the acked log back on :5001; open calls get `op_state{lost}`; `max_resumes` 1.
-
----
-
-## 5. Event schema (`docs/EVENTS.md`)
-
-Every event: `session_id`, `seq`, `ts`, `schema`, `type`, `body`. `ts` is data, never a fold input; time inside the fold comes from `clock` events. Ids derived: `turn_id`, `question_id`, operation ids, `ticket_id` = `h(user, tenant, session_id, seq)`; `call_id` is vLLM's, verbatim. What turn T saw = events with `seq ≤ T.includes_through_seq`.
-
-| type | body | writer |
-|---|---|---|
-| `session_start` | user, tenant, workflow run id, config hash, `system_hash`, `tools` (name, side, pin), harness version, image version, `resumed` | guest main |
-| `input` | input_id, kind (`task`/`follow_up`/`steer`/`ui_response`), text, dedupe | inbox |
-| `clock` | kind (`host_hello`/`host_heartbeat`/`turn_clock`/`grace_*`/`idle_timer`/`question_deadline`/`wall_clock`), at | coordinator |
-| `turn_start` | turn_id, type, `includes_through_seq`, model, params, `request_hash`, preamble hash, `workspace_tree_id` | coordinator |
-| `llm_response` | turn_id, message verbatim, finish_reason, usage, provider response id | provider |
-| `tool_call` | turn_id, call_id, name, side, args, state RUNNING | submit |
-| `guard_decision` | call_id or question_id, decision, reason, policy id | guard / coordinator |
-| `op_state` | call_id, state (`queued`/`running`/`done`/`failed`/`timeout`/`lost`), pid or side ref, duration_ms | ops / resume |
-| `tool_result` | call_id, content verbatim (truncated at `spill_threshold`), spill_ref, rewrite (after_tool) | ops / hooks |
-| `wake` | reason, result_ids[], input_ids[] | coordinator |
-| `question` | question_id, call_id, text, options, deadline | tools |
-| `parked` | checkpoint seq, reason | coordinator |
-| `compaction` / `memory` / `bulk` / `checkpoint` / `error` | as draft 5 | — |
-| `settle` | task input_id, outcome (`done`/`failed`/`timeout`/`escalated`), answer, usage totals, workspace manifest | coordinator |
-
-Host-session events (written by the worker into a sibling log `events/host-*.jsonl`, linked by session): `workflow{task_signal/activity_start/heartbeat/completed/parked}`, `side_call{host/device/mcp}`, `gateway{list/call/quarantine}`, `vm{restore/snapshot/destroy}`, `usage`. These are the diagram's purple ▶ wiring.
-
-Schema rules as draft 5, plus: a `tool_call.side` must match `session_start.tools`; `side_result` for an unknown or terminal `call_id` is recorded `input{dedupe: late}` and ignored.
-
-Confirmed fold rules (M0 review): a first `tool_result` for a call whose placeholder was already committed must carry `late: true` (the strict reading: `late` always equals the state-derived predicate); `queues.follow_up` and `queues.steer` are both lists of seqs, so logs with those inputs hash differently from the first fold draft (no golden has them).
-
-Canonical form for hashing (`protocol/canonical.py`): sorted keys, no whitespace, NFC strings; ints as digits, finite floats by their shortest round-trip text (tool arguments carry floats), NaN and infinity rejected; a body that cannot be canonicalised is a schema error. Ids: `derive_id(user, tenant, session_id, seq, kind)` → `<kind>_<24 hex>`.
-
----
-
-## 6. The coordinator (guest)
-
-As draft 5 section 6, with these additions: host-originated operations are `op_state{running, side}` until `side_result` arrives or `op_timeout_s` for that side expires (device: `TOOL_TIMEOUT` 60; host skill: 120; mcp: the upstream's `timeout_s` relayed in `hello`); `park` is honoured only at a turn boundary or while every running operation is host-originated (their results are replayed on resume); the idle timer (10 min) is a `clock` + `log` in sync mode.
-
-Limits from `hello` (tenant keys): `max_tools` → operations per task, `max_tokens`, `wall_clock_s`, `op_timeout_s` by side, `max_turns`, `spill_threshold` 2000, spill quota.
-
----
-
-## 7. Context assembly (guest)
-
-As draft 5 section 7: system block fixed at `session_start` (tenant prompt without `{current_time}`, profile, memory index, tool definitions); committed prefix with tool messages; per-turn preamble (time from `clock{turn_clock}`, recalled memories delivered in the input's `attachments`, `[new memory]` lines); compaction as a turn; memory events with `derived_from`. `workspace_tree_id` per turn is the shadow-git tree hash of `/workspace`.
-
-**Memory stays on local files (D23).** Two tiers, both markdown with frontmatter under the bind-mounted `data/` volume: user-tier under `data/users/{user}/memory/` (shared across the user's tenants and sessions) and session-tier under the session directory's `memory/`. The host reads them at two points only: at `session_start`, to put the two `MEMORY.md` indexes and the profile block into `hello.system_block`; and at each input, to run `MemoryStore.recall(message)` and attach up to three bodies to the `task`/`follow_up` message. Writes happen only through the host-side `remember`/`forget` skills; each write is a `memory` host event carrying the file's sha256 and the `call_id` it came from, and a compaction summary is written to the session tier with `derived_from = summary_turn_id`. Replay therefore needs the log, not the files: the index hash in `session_start` and the attached bodies in each `input` fix what the model saw. A bucket-backed `MemoryStore` can be added later behind the same class without touching the guest.
-
----
-
-## 8. Tools
-
-**Guest built-ins**: `read`, `write`, `edit`, `apply_patch`, `bash`, `grep`, `glob`, `ls`, `todo`, `question`, `skill`. Operation manager as the diagram: thread pool for file tools, process groups for bash, per-file queue, abort kills the tree, spill files on :5001, tree id after mutating ops.
-
-**Host side** (`app/host/sides.py`): the worker calls `registry.execute_server_tool(name, args, allowed)` in an asyncio task and answers `side_result`. `remember`/`forget` write under the session or user directory as today and the worker records a `memory` host event with the sha256.
-
-**Device side**: `tool_call{side: device}` → SSE `tool_call{id, name, arguments}` (unchanged payload) → `POST /tool-result` → `side_result`. Survives a dropped stream and a restart: the open call is re-emitted to the next stream that attaches.
-
-**MCP side**: `tool_call{side: mcp}` → the guest itself calls the gateway over :5011 (`call_tool` or a promoted direct tool); the forwarder stamps user, tenant and session on the way. The result is the operation's result; no `side_result` needed.
-
-**Pipeline**: validate (schema; one repair turn for malformed JSON, never a silent `{}`) → allowlist (`session_start.tools`) → `before_tool` chain → submit → operation → `tool_result` → `after_tool` chain (`sanitize`, avatar rewrite; appended). Doom loop and `finish_reason = length` as draft 5.
-
-**Guest tenant (avatar)**: a tenant profile with `auth: origin`, `local_skills: ["avatar_control"]` (host side), limits as today; same engine, thin route; `guest.py`'s loop deleted in M6.
-
----
-
-## 9. MCP gateway (`mcp-gateway/`, `docs/GATEWAY.md`)
-
-> As built, `docs/GATEWAY.md` is authoritative where it differs from this design: deny wins over allow (not first match), promoted lists live in `gateway.json` (not `tenants.json`), and the per-session pin table is persisted to disk under the gateway's state dir (it is not rebuilt from `session_start`, which holds only the promoted and meta pins).
-
-**Serving the guest** (`tool_server.py`; the diagram's south side) — one MCP streamable-HTTP server. Every request arrives through the forwarder with `X-SB-User`, `X-SB-Tenant`, `X-SB-Session` set by agent-api (the identity assurance behind those headers is OpenShell's). Surface:
-
-| Tool | Behaviour |
-|---|---|
-| `search_tools(query, limit)` | policy-filtered names and one-line descriptions for the tenant |
-| `describe_tool(name)` | full schema; the pinned definition |
-| `call_tool(name, arguments)` | validates against the pin, forwards to the upstream, returns content |
-| promoted direct tools | tenant `promoted: [...]` in `tenants.json`; listed as first-class tools in `list_tools` so the model calls them without the meta-surface |
-
-`list_tools` for a tenant = promoted tools + the three meta tools. The guest's `session_start.tools` records exactly this list with pins, so a session's tool surface is fixed and replayable.
-
-**Upstream servers** (`upstreams.py`, `pins.py`; the diagram's north side) — one client per upstream (today: `wcc-events`, `wcc-mentorship`, `wcc-analytic`; config moves from `tenants.json`'s `mcp_servers` to the gateway's config, same keys). The existing `app/mcp/client.py`, `schema.py` and `ssrf.py` move here. Tool definitions are cached with `tool_defs_ttl_s` and **pinned per session**: `pin = sha256(canonical definition)` at the session's first `list_tools`; a later refresh that changes a pinned tool marks it `quarantined` for sessions holding the old pin (calls return a clear error, new sessions get the new pin). `input_required` from an upstream (the WCC servers use it for approvals) is relayed as an MCP elicitation to the guest, which turns it into a `question`.
-
-**Policy** (`policy.py`): per tenant: upstream names allowed, tool allow/deny globs, promoted list, per-call timeout from the upstream config, max concurrent calls per session (2). First match wins; default deny for unknown upstreams.
-
-**Events**: the gateway posts `gateway{list, call, quarantine, error}` to agent-api (`POST /internal/gateway-events`, internal network) which writes them to the session's host log.
-
-**Stateless**: no session affinity; the pin table is keyed by session and rebuilt from the session's `session_start` if the gateway restarts.
-
----
-
-## 10. Temporal (`flows/`, `docs/FLOWS.md`)
-
-Temporal owns orchestration: when a task starts, how long it may run, what happens when the worker dies, how long a question may wait, when a schedule fires. The harness event log owns what the model saw. The two never duplicate each other: the workflow history holds signals, activity attempts and timers; the session log holds turns, calls and results.
-
-**SessionWorkflow** — one per session, started with `signal_with_start` by the first task, workflow id `{user}/{tenant}/{session_id}`:
-
-```text
-loop:
-  wait for a `task` signal (or a `schedule` signal)          ─ dedupe by input_id
-  prepare_vm        activity  retry 3×, start_to_close 60 s   ─ restore base or parked snapshot; hello
-  run_task          activity  heartbeat 60 s, heartbeat_timeout 120 s,
-                              start_to_close = wall_clock_s, retry 1× with heartbeat details
-                    returns settle{outcome} | parked{question_id}
-  if parked:        park_vm activity → wait for `answer` signal with timer answer_wait_s
-                    answer → run_task(resume=True) ; timer → deliver(escalated)
-  deliver           activity  retry 3×  ─ workspace manifest, ticket projection, final SSE `done`
-  continue-as-new after 50 tasks or when history passes 10 000 events
-```
-
-- **Signals**: `task{input_id, text, kind}`, `answer{question_id, text}`, `abort{reason}`. A redelivered POST sends the same `task` signal; the workflow keeps a set of seen `input_id`s and ignores the duplicate. **Queries**: `status` (idle, running, parked, which question). **Update** (optional, M5): `submit_task` returns when the task is accepted, so a client that cannot hold SSE still gets an acknowledgement.
-- **Activities** are the host half (`app/host/worker.py`): `prepare_vm`, `run_task`, `park_vm`, `deliver`. `run_task` relays events, heartbeats every 60 s with the last acked `seq` as heartbeat details; if the worker process dies, Temporal retries the activity once and the retry resumes the guest from that `seq` (section 4.5), so a crash never reruns a model turn. M0 spike caveat: the SDK throttles heartbeats and flushes buffered ones only on a raised failure, so after a SIGKILL the retry may see a `seq` well behind the guest's; the resume path must therefore treat the heartbeat `seq` as a floor and take the guest's acked log as the truth, which section 4.5 already requires.
-- **Questions** (D12): the guest's `question` with `ui_attached=false` makes `run_task` return `parked`; the workflow parks the VM and waits on `answer` with a durable timer. The phone's `POST /chat {answer_to}` finds the session's workflow and signals it. `answer_wait_s` per tenant (phone: 24 h; guest: 60 s).
-- **Schedules**: `schedules.py` creates one Temporal Schedule per entry in `tenants.json` (`schedules: [{cron, prompt, session}]`). A schedule action cannot signal-with-start (SDK 1.34 finding, M0 spike), so the action starts a one-shot `ScheduleTickWorkflow` whose `signal_session` activity signal-with-starts the session workflow with `kind: schedule` and `input_id = {schedule_id}-{fire_time}`. Catch-up policy: skip missed runs. Example: the morning brief at 07:00 into session `daily`.
-- **Chat path**: `POST /chat` appends `input` to the session inbox, `signal_with_start`s the workflow, and streams the session's live events; the SSE stream is a projection and never the thing the task depends on. `GET /sessions/{id}/events?after_seq` catches up; `GET /sessions/{id}` adds the workflow `status` query.
-- **Server**: compose service `temporal` running the dev server (`temporalio/temporal` CLI image, verified Server 1.32 / UI 2.54) with `--db-filename /data/temporal.db` on the bind-mounted volume and `--namespace secondbrain`; the dev server bundles the UI on :8233 (localhost only), so a separate `temporal-ui` service is needed only after the move to `auto-setup` + Postgres; retention 30 days (set on the namespace; the dev default is 24 h). Moving off the home server means `temporalio/auto-setup` with Postgres and the same worker code.
-- **Worker**: `flows/worker.py` starts a `temporalio` worker on task queue `secondbrain-agent` in the agent-api process at startup (behind `AGENT_ENGINE=harness`); workflow code in `flows/session_workflow.py` is deterministic and imports nothing from `app/` (the SDK's workflow sandbox enforces it); activities are the only place that touch the VM, the session dir or the phone.
-
-What is built for this (M0 delivered the `flows/` package with 12 passing tests on the time-skipping server, the local CLI server and a docker dev server; `harness/docs/spikes/temporal.md` has the findings): the `temporalio` dependency and the compose service; `SessionWorkflow` with signals, queries, timers and continue-as-new; the four activities; schedules from `tenants.json`; the worker bootstrap; workflow tests on the SDK's time-skipping test server; a `temporal` CLI runbook (list, describe, signal, terminate, reset) in `docs/FLOWS.md`.
-
----
-
-## 11. Security layer: NVIDIA OpenShell (out of scope here)
-
-Assumed provided by OpenShell, not designed in this plan: VM isolation hardening and jailing, the egress policy for the guest (only the five vsock ports), credential and token injection at the LLM proxy and at the gateway's upstream clients, identity binding between a VM and its session (what the diagram calls `bind_check`), DLP on tool results, and tamper-evidence of stored logs.
-
-Hooks the harness exposes so OpenShell can own those: the sandbox manager's launch and destroy calls (`sandbox/firecracker.py` is an interface with one backend; OpenShell's runtime is the second backend if it brings its own VM); the per-session UDS endpoints (one per port, so policy attaches per session); the forwarder's three identity headers; the upstream clients' credential lookup (a function, not a file); and the host event log. Confirm each against the OpenShell documentation at M0 and record the outcome in `docs/SECURITY-INTEGRATION.md`.
-
----
-
-## 12. Deterministic replay
-
-The ten invariants of draft 5 section 10, unchanged, plus: `tool_call.side` and `session_start.tools` are in `State` so replay rejects a call to a tool that could not have been offered; host-originated results replay from `tool_result` like any other; the gateway's pins are part of `session_start`, so a replay against a changed upstream still folds.
-
----
-
-## 13. Milestones
-
-Sizes: S ≈ days, M ≈ 1–2 weeks, L ≈ several weeks of one person.
-
-### M0 — contracts and spikes (M)
-`harness/protocol/` with tests and the purity test; `docs/PROTOCOL.md`, `EVENTS.md`, `REPLAY.md`; three golden logs (text answer; device tool with a late duplicate; mcp tool via gateway). Spikes recorded as findings: Temporal dev server on the box, a heartbeating activity that survives a worker restart, and a 24-hour timer on a parked workflow; Firecracker + vsock on the RTX 5080 server (`/dev/kvm` inside the agent-api container); OpenShell integration points (section 11). **Exit:** fold passes goldens; validator rejects every schema rule; three spike notes in `docs/`.
-
-### M1 — the loop in a microVM, four sides (L)
-`harness/guest/`: main (idle-wait, connect out, hello, run, settle), transport over `AF_VSOCK` with a Unix-socket connector for tests, inbox, coordinator, log-writer, context builder, provider over :5010 (non-streamed), guest built-ins, operation manager. `agent-api/app/host/`: worker (no Temporal yet: direct call), per-session UDS endpoints (the same listener serves Firecracker's host-side vsock sockets and the test double), LLM proxy, `sides.py` for host and device tools, state sync, `stream.py`, `AGENT_ENGINE` switch, projections for `history.jsonl` and `trace.jsonl`. `sandbox/firecracker.py`: boot from rootfs over the Firecracker API (vsock device, read-only rootfs, `/workspace` drive, kill); `harness/image/`: zipapp of guest + protocol, rootfs build, kernel fetch. Fakes: scripted vLLM server, fake host, guest as a subprocess. **Exit:** on the server, the owner's phone runs a calendar query and a web search through a Firecracker VM on `harness`; the no-TAP VM cannot reach the network; redelivered POST runs once; goldens reproduced live by the fake-host end-to-end test; existing tests green under both engines.
-
-### M2 — context and streaming (M)
-Fixed system block, prefix with tool messages, preamble, compaction turn, memory events, streamed provider through the proxy, `LLM_STREAM` fallback. **Exit:** vLLM prefix-cache metrics show hits from turn 2; a 40-turn session compacts and replays; streamed hermes tool calls verified on vLLM 0.11 or the fallback documented.
-
-### M3 — snapshots, park and resume (M)
-Base snapshot with the harness idle before it connects out, and restore from it; per-session park and idle snapshots; resume with log return; workspace manifest at settle; compose devices and the `vm/` cache volume. **Exit:** `act()`→`ready` < 200 ms from snapshot; park and resume a session across an hour with the same `seq`; kill the VM mid bash → resume with `op_state{lost}`; two VMs from one snapshot produce distinct ids; `AGENT_ENGINE` default flips to `harness` for the default tenant.
-
-### M4 — MCP gateway (M)
-`mcp-gateway/` tool server, upstreams, policy, pins and quarantine, promoted tools, elicitation relay, gateway events; `gateway_forwarder.py`; `MCPProxySkill` removed; WCC config migrated. **Exit:** a WCC events task completes through the gateway from inside the VM; a changed upstream definition quarantines the pinned session and a new session sees the new tool; `search_tools`/`call_tool` and a promoted tool both work; the gateway restarts mid-session without losing a pin.
-
-### M5 — Temporal, questions, schedules (M)
-`temporalio` dependency, `temporal` and `temporal-ui` compose services, `flows/` package: `SessionWorkflow` (signals, queries, timers, continue-as-new), the four activities in `app/host/worker.py`, worker bootstrap, schedules from `tenants.json`, `question` tool and `answer_to`, park/resume, escalation, tickets from `deliver`, workflow tests on the time-skipping test server, the CLI runbook. **Exit:** a task that asks a question, waits 30 minutes with the VM parked, and finishes after the answer; a 10-minute fake MCP tool completes with no client connected and the Temporal UI shows heartbeats then completion; kill agent-api mid-task → the activity retries from its heartbeat `seq` and the task finishes with no duplicate turn; the morning-brief schedule fires.
-
-### M6 — replay hardening, async option, legacy removal (M)
-`replay`/`verify` CLI; traces endpoints read from the fold; `migrate.py --events`; guest tenant on the same engine and `guest.py`'s loop deleted; `app/agent/loop.py` removed; `async_tools=True` measured on a fixed task set; section 14 as tests; WCC tenants moved. **Exit:** every golden and CI log replays; async finding recorded; all tenants on `harness`.
-
-Deferred: guard policy ⑦, reviewer stratum, subagents, a second LLM provider through the proxy, embeddings for memory recall, a bucket backend for the sink and the memory store.
-
----
-
-## 14. Edge cases as a test list
-
-- Same `input_id` twice → one `task` signal acted on, one turn; the second POST attaches.
-- `finish_reason = length` → no tool in that message runs.
-- Malformed tool `arguments` → one repair turn, then an error result.
-- Tool not in `session_start.tools`, or a side mismatch → `guard_decision{deny, allowlist}`; in a log it is a schema error.
-- Device result for an unknown or terminal `call_id` → 409, `input{dedupe: late}`.
-- Device result after an agent-api restart → accepted, task completes.
-- Client disconnects mid-task → task continues under the session workflow; `GET /events?after_seq` catches up.
-- MCP tool exceeds upstream `timeout_s` → `op_state{timeout}`, error result, turn continues.
-- Upstream definition changes under a pinned session → quarantine error; new session sees the new pin.
-- Gateway unreachable → error result; task continues; `gateway{error}` host event.
-- vLLM 502/503/504 or down → proxy retries, auto-start path, one `error` event after the last retry.
-- Tool result over `spill_threshold` → truncated event, full text on :5001, `bulk` with sha256.
-- Context over window − reserve → compaction turn, retry once, then `failed`.
-- `max_tools` reached → wrap-up turn without tools, `settle{done}`.
-- Question deadline with `ui_attached=false` → park, workflow waits on `answer`; answer → resume; `answer_wait_s` timer → `escalated`.
-- Doom loop → question.
-- Park requested mid-bash → park waits for the turn boundary; a bash longer than `park_grace_s` is killed and recorded `op_state{killed}`.
-- Two VMs restored from one base snapshot → distinct ids and logs.
-- VM dies mid-tool → resume via log return, open call `lost`, task completes.
-- Session idle past `session_idle_s` → VM snapshotted and destroyed; the next task restores it.
-- Activity heartbeat stops (worker crash) → Temporal retries `run_task` once with the last heartbeat `seq`; the guest resumes from it; a second failure fails the task and the workflow stays signalable.
-- Session workflow history past 10 000 events or 50 tasks → continue-as-new carries the seen `input_id`s and the parked state.
-- Replay mismatch or broken checkpoint chain → hard error naming the seq.
-- A hook reading `time()` → purity test fails.
-
----
-
-## 15. Test strategy
-
-| Layer | How |
-|---|---|
-| protocol | unit: envelope/ack/resend, schema rules, canonical hashing, id derivation, fold, checkpoint chain, goldens; purity test |
-| guest | unit with fakes for transport, provider, ops, clock |
-| host | unit; proxy against a fake vLLM; sides against fake skills and a fake device; state sync |
-| gateway | unit for policy and pins; integration against a fake upstream and the real WCC server in staging |
-| flows | `SessionWorkflow` on the SDK's time-skipping test server with mocked activities: dedupe, park → answer, park → timer, continue-as-new; one end-to-end run against the compose dev server |
-| microVM | one job on a `/dev/kvm` node: restore ×2, park/resume, kill/resume |
-| determinism | two live runs with the scripted provider → identical state hashes |
-| replay | every golden and CI log replays after the run |
-| live | one manual checklist per milestone: phone, avatar page, one WCC tenant |
-
-CI: `uv run pytest` for agent-api and the gateway as today; `make image` and the microVM job on the server runner.
-
----
-
-## 16. Risks
-
-| Risk | Mitigation |
-|---|---|
-| Streamed hermes tool calls mis-assemble on vLLM 0.11 | D17 flag; the non-streamed path is what runs today. |
-| Firecracker inside the agent-api container needs `/dev/kvm`, `/dev/vhost-vsock` and capabilities compose must grant | M0 spike on the actual server; fallback is a sibling `sandbox-host` container the worker talks to over a UDS. |
-| Park/resume across snapshots with an open vsock connection | Park only at a turn boundary with no guest operations running; the guest closes its sockets before `parked`. |
-| Workflow code must be deterministic; a careless import or clock read breaks replay of the workflow history | Workflow module imports only `flows/` and the SDK; the sandbox rejects the rest; activities do all I/O. |
-| Temporal dev server with SQLite is not meant for production | Fine for one home server; the Postgres `auto-setup` compose is the documented step up, same worker code. |
-| Gateway pins make upstream deploys visible as quarantines | Quarantine is per pinned session only; new sessions pick up changes; the WCC servers deploy between sessions in practice. |
-| Thread-per-session coordinator and pollers inside an asyncio app | Hand-off only through queues and `call_soon_threadsafe`; `SessionQueue`'s semaphore caps concurrent sessions at 5. |
-| OpenShell's integration surface differs from section 11's assumptions | Each assumption is a named hook; M0 records which hold and which need an adapter. |
-| Three new services (Temporal, gateway, VM image) on one home server | Each has a compose profile and can be disabled; `AGENT_ENGINE=legacy` keeps the phone working without any of them. |
-
-Open questions: (1) does the iOS app adopt `GET /events` and `input_id` in its next release? (2) `answer_wait_s` for a parked phone task — hours or days? (3) which WCC tenant is the first non-owner canary? (4) does the VM image carry a project toolchain (node, python packages) for the default tenant, and who builds it?
-
----
-
-## 17. Success metrics and the switch-over gate
-
-Per tenant before `engine: harness` is set for it: existing tests green under both engines; 100 % of that tenant's sessions since M1 replay and verify; 0 duplicate turns from client retries; device and MCP completion after a dropped stream or restart ≥ 95 %; `act()`→`ready` < 200 ms p50 from snapshot; p50 non-model time per turn < 300 ms in Firecracker; parked task resume ≥ 95 %; prefix-cache hit rate reported. Order: default tenant → guest → WCC.
-
----
-
-## 18. Fit to the v4.1 diagram
-
-Coloured boxes map as in draft 5 §16, with the restored parts: Zone 0 → the microVM and `harness/guest/`; Zone 1 → `agent-api/app/host/`; vsock control channel → section 4; LLM egress proxy → `llm_proxy.py` (:5010; a remote vendor's key from its env var, none for vLLM); gateway forwarder → `gateway_forwarder.py` (:5011); MCP gateway (tool server, upstreams, policy, pins) → section 9; Step Functions stub → Temporal, section 10; actor worker → `worker.py` (act(), heartbeat, artefacts; no git); sandbox manager → `sandbox/firecracker.py` with park/idle snapshots; state sync → `state_sync.py` and the session dir; S3 → `local_dir` sink for the event log, spill and workspace, and the local `data/users/` and session `memory/` files for memory (D23); no bucket anywhere.
-
-Grey boxes: ⑦ in-VM guard → D5; reviewer stratum → D9; audit/review UI → D10. Orange (secret injection), bind_check, token broker, DLP, launcher → OpenShell (section 11).
-
-Diagram follow-ups for v4.2: ports 5000 · 5001 · 5010 · 5011; a fourth tool side "host" beside device and mcp, with `side_result` on the control channel; `park`/`parked` and the per-session snapshot in the sandbox manager box; retitle the Step Functions stub "Temporal: session workflow · signals · schedules"; drop the web proxy; relabel every orange element "OpenShell". Retitle the S3 box "local data/ volume: event log · snapshots · spill · memory files (bucket later)".
+| M0 | §10 answered, written into this file | items 2–9 done (5 closed by the draft-9 review, 6–9 by the draft-11 review); item 1a runs in M1, 1b in M2 |
+| M1 | before anything: the staged removal of the old engine is committed. First, by hand: the test hostname in Cloudflare, a throwaway test container and the Access WebSocket check from a computer (§10 item 1a). Then: compose (`llm` moved to `vllm/docker-compose.yml` at 24576 / 0.90, copied from the box file; second openhands volume, no `agent-net`, no `extra_hosts`, VS Code off, port `127.0.0.1:8000`, `depends_on: tools` and a `tools` health check, cloudflared on `llm_internal` too, `dcgm-exporter` behind a profile, the upgrade comment), `.env.example` (the tag comment on its own line), `scripts/openhands-setup.py` (`vllm` plus one LLM profile per vendor key present, `--env-file`, `public_skills: []`, condenser 12,000, placeholder persona, MCP `timeout` unset, `--tools-url`, three-step smoke that accepts both endings, `--verify-conversation` with a search), `scripts/test-branch.sh` (`--image-tag`, the recreate check) | §10 item 1a answered; smoke passes on port 8001 with vLLM on `1.64.1-python`, including after a recreate; `web_search` works from a phone-profile chat |
+| M2 | IndexApp: first a one-screen WebSocket test build for §10 item 1b (you run it), then the WebSocket client (first-frame auth, end-of-turn rule, delta rendering, its own idle timer, coming back with the resend check), model picker (global, applied on send), "Test connection" on `/api/profiles`, device tools and the Skills tab removed (Swift written here, built in Xcode); the last old-protocol build archived | a real chat through the test hostname with the service token, status line visible, two messages in one chat, a reply that finished while the phone was locked shown on return |
+| M3 | docs: README and CLAUDE.md match the running stack: draft number (both say draft 8; the plan is draft 12; `CHANGELOG.md` says draft 7), and both name the commit that removed the old engine instead of "git history before 2026-11-29"; README drops the quick tunnel, the single `~/data/SecondBrain/openhands` volume, the `--profile local-llm` step (vLLM from `vllm/docker-compose.yml`), the `wcc-mcp` arrow, the `agent-net` step and the wcc tokens; says prod runs from `~/data/SecondBrain` (§7); `.env.example` stops saying the setup script registers wcc | a fresh clone comes up from the docs |
+| M4 | prod switch (§7) | hostname on openhands, phone on prod URL; after a week the clean-up of §7 (dry run first): old containers and the old app build removed, `llm.yingliu.site` still answers |
+| M5 | wcc proxy with the question relay (§4) | a wcc tool call and a relayed question both complete from a chat |
+| M6 | OpenShell variant (§9) | both gates pass on the test stack |
+| later | avatar page backend; scheduled prompts; the terminal tool; fp8 KV cache | separate drafts |
