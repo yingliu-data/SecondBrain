@@ -1,53 +1,9 @@
 services:
-  # -- LLM Inference (vLLM) ------------------------------------------------
-  # OpenAI-compatible server. Serves /v1/chat/completions and /health on :8080,
-  # reached by OpenHands' `vllm` LLM profile at http://secondbrain-llm:8080/v1.
-  llm:
-    profiles: ["local-llm"]   # Only starts with: docker compose --profile local-llm up -d llm
-    image: vllm/vllm-openai:v0.11.0
-    container_name: secondbrain-llm
-    restart: unless-stopped
-    ipc: host
-    command:
-      - "--model=Qwen/Qwen3-14B-AWQ"
-      - "--served-model-name=qwen3-14b"
-      - "--quantization=awq_marlin"
-      - "--dtype=float16"
-      - "--max-model-len=32768"
-      - "--max-num-seqs=4"
-      - "--gpu-memory-utilization=0.85"
-      - "--enable-auto-tool-choice"
-      - "--tool-call-parser=hermes"
-      - "--reasoning-parser=qwen3"
-      - "--host=0.0.0.0"
-      - "--port=8080"
-    environment:
-      - HF_HOME=/root/.cache/huggingface
-      - HF_HUB_OFFLINE=1
-    volumes:
-      - ~/data/SecondBrain/hf_cache:/root/.cache/huggingface
-    networks:
-      - llm_internal
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities: [gpu]
-        limits:
-          memory: 24G
-    healthcheck:
-      test: ["CMD-SHELL", "python -c 'import urllib.request,sys;sys.exit(0 if urllib.request.urlopen(\"http://localhost:8080/health\",timeout=3).status==200 else 1)'"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 300s
-
   # -- OpenHands agent-server (the agent engine; PLAN.md) --------------------
   # The iPhone app talks to it directly through the tunnel: REST under /api,
-  # the event WebSocket under /sockets. Pinned by tag in .env; an upgrade is a
-  # tag bump + scripts/openhands-setup.py (profiles, MCP servers, smoke test).
+  # the event WebSocket under /sockets. Pinned by tag in .env; PLAN.md §8 has the
+  # upgrade steps (a new tag passes scripts/test-branch.sh before prod's .env changes).
+  # The local model (secondbrain-llm) is its own compose project: vllm/docker-compose.yml.
   openhands:
     image: ghcr.io/openhands/agent-server:${OPENHANDS_IMAGE_TAG:-1.64.1-python}
     container_name: secondbrain-openhands
@@ -55,16 +11,25 @@ services:
     environment:
       - OH_SESSION_API_KEYS_0=${OH_SESSION_API_KEYS_0}   # the app's X-Session-API-Key
       - OH_SECRET_KEY=${OH_SECRET_KEY}                   # encrypts stored LLM keys; keep stable
+      - OH_ENABLE_VSCODE=false
     volumes:
-      # conversations, profiles and MCP settings (the server's cwd is /, data under /workspace);
-      # the image runs as user `openhands`: chown the host dir to its uid once
-      - ~/data/SecondBrain/openhands:/workspace
+      # The image runs as uid 10001 (`openhands`): chown both host dirs to it once.
+      # conversations
+      - ~/data/SecondBrain/openhands/workspace:/workspace
+      # LLM profiles, agent profiles, settings.json with the MCP registry; without
+      # this mount a recreate of the container wipes them
+      - ~/data/SecondBrain/openhands/config:/home/openhands/.openhands
     networks:
       - llm_internal        # secondbrain-llm
       - tunnel_network      # cloudflared + tools
-      - agent-net           # wcc-mcp
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+    ports:
+      # Localhost only, for scripts/openhands-setup.py on the host. The session key
+      # is a root credential (PLAN.md §0): never publish this port wider.
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      tools:
+        # a chat created while tools does not answer has no web search, with no error
+        condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "python -c 'import urllib.request,sys;sys.exit(0 if urllib.request.urlopen(\"http://localhost:8000/health\",timeout=3).status==200 else 1)'"]
       interval: 30s
@@ -84,6 +49,13 @@ services:
     restart: unless-stopped
     networks:
       - tunnel_network      # reachable by openhands; has internet for the search backend
+    healthcheck:
+      # the image has no curl
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8000), 2).close()"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
 
   cloudflared:
     image: cloudflare/cloudflared:latest
@@ -94,13 +66,16 @@ services:
       - TUNNEL_TOKEN=${CF_TUNNEL_TOKEN}
     networks:
       - tunnel_network
+      - llm_internal        # the hostname llm.yingliu.site reaches secondbrain-llm:8080;
+                            # the network is internal, so this gives the LLM no egress
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
   # -- GPU Monitoring (optional) ---------------------------------------------
   # Exposes GPU metrics at :9400/metrics for Prometheus/Grafana.
-  # Safe to remove if GPU monitoring is not needed.
+  # Only starts with: docker compose --profile gpu-metrics up -d dcgm-exporter
   dcgm-exporter:
+    profiles: ["gpu-metrics"]
     image: nvcr.io/nvidia/k8s/dcgm-exporter:latest
     container_name: secondbrain-dcgm
     restart: unless-stopped
@@ -120,7 +95,7 @@ networks:
   llm_internal:
     driver: bridge
     internal: true    # No internet access for LLM
+    # vllm/docker-compose.yml joins this network as external, so this project
+    # comes up first; `docker compose down` here cannot remove it while vLLM runs.
   tunnel_network:
     driver: bridge
-  agent-net:
-    external: true    # Created once on the VM (docker network create agent-net); wcc-mcp joins it too

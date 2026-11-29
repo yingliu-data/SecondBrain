@@ -3,9 +3,8 @@
 Scope: the OpenHands agent-server is the iPhone app's backend, on plain Docker Compose, with
 the minimum around it: the local vLLM, the Cloudflare tunnel and Access, a `tools` MCP server
 with web search. The wcc tools come later (§4), as does OpenShell (§9). The old engine's
-removal is staged on `staging` and not committed yet: the last commit, `a01eaad`, still has
-the old engine and is where §4 reads the old gateway from. The removal is committed before
-M1 starts, and §7's prod switch names that commit.
+removal is commit `8471cea` on `staging`; the commit before it, `a01eaad`, still has the old
+engine and is where §4 reads the old gateway from.
 
 Verified on 2026-11-29 on the live box: the official agent-server image reached
 `secondbrain-llm` (vLLM, `qwen3-14b`) through an LLM profile and answered through the
@@ -18,6 +17,12 @@ the only image on the box, `latest-python` built from `main` (git `135b3511`, di
 1.64.1). That is not the `1.64.1-python` release `.env.example` pins. M1 pulls
 `1.64.1-python` and runs the setup script and smoke on it (the checks so far were made by
 hand; the script is written in M1) before anything is called verified on the pinned image.
+
+M1 run (2026-11-29, `1.64.1-python`, git tag `v1.64.1`): `scripts/test-branch.sh --here`
+passes end to end on the pinned image against the running vLLM: the schema check, the setup,
+the three-step smoke, and the recreate check with a search in the old conversation. One new
+finding, the conversation lease (§10 item 10). The Access WebSocket check (§10 item 1a)
+passed the same day through `secondbrain-test.yingliu.site`, so the design stands.
 
 Draft 10 folds in the draft-9 review (`PLAN-REVIEW-draft9.md`, not kept in the repo;
 2026-11-29, a throwaway agent-server wired to the
@@ -326,6 +331,10 @@ gateway (`mcp-gateway/app/upstreams.py`, `gateway.py` in commit `a01eaad`), kept
    measured; `full_state` has no field for it). If its text is the one about to be sent,
    the message did arrive and is handled as accepted. Two identical messages in a row can
    fool this check; accepted.
+   A 404 "Conversation not found" on a stored id, or a socket closed with 4004, is not a
+   lost chat: for about a minute after the server was killed its conversations answer that
+   way (§10 item 10). The app keeps the id, shows "server restarting" and tries again; it
+   starts a fresh conversation only when `GET /api/conversations/{id}` itself answers 404.
 6. **Settings**: a "Model" picker filled from `GET /api/profiles` (default `vllm`), stored in
    the Keychain. Changing it makes no request; each chat is switched when it next sends
    (step 2). "Test connection" calls the same `GET /api/profiles` with the session key
@@ -377,7 +386,8 @@ buttons, the inline Markdown.
 ## 7. Side-by-side rollout (`scripts/test-branch.sh`, recreated in M1)
 
 Same shape as the deleted script (worktree at `origin/<branch>`, test containers next to
-prod), starting the new stack. No quick tunnel: the session key is root in the container (§0),
+prod), starting the new stack. `--here` in place of a branch uses the checkout as it is,
+for changes not pushed yet. No quick tunnel: the session key is root in the container (§0),
 so the test stack sits behind Access like prod.
 
 1. Remove the old engine's test containers (`secondbrain-test-agent-api` and its gateway still
@@ -394,7 +404,8 @@ so the test stack sits behind Access like prod.
    resolves to prod's container on `tunnel_network`) and
    `--env-file ~/data/SecondBrain/.env` (the worktree has no `.env`; §3.1). Fail here if
    anything is off.
-4. Recreate `secondbrain-test-openhands` (remove and start again on the same volumes), then
+4. Recreate `secondbrain-test-openhands` (stop, remove and start again on the same volumes,
+   as `docker compose up -d` does), then
    run the setup script with `--verify-conversation <the smoke conversation's id>`: the
    profiles, the MCP entry and the conversation must have survived, and the conversation
    must still be able to search (§10 items 2 and 8).
@@ -502,7 +513,11 @@ container (see the image caveat at the top; M1 reruns on `1.64.1-python`), excep
      "LLM profile 'default' not found"). Then a WebSocket client on any computer sends the
      two `CF-Access-*` headers on the upgrade to
      `wss://secondbrain-test.yingliu.site/sockets/events/{id}`, sends the key as the first
-     frame (§5.3) and must receive `full_state`. **Open, M1.**
+     frame (§5.3) and must receive `full_state`. **Yes** (2026-11-29, against the test
+     stack on `1.64.1-python`, the prod service token): `full_state` arrived through Access.
+     The test hostname must be a domain of the same Access application as
+     `secondbrain.yingliu.site`: under another application the token is not accepted and
+     the upgrade is answered with a 302 to the login page.
    - b. **iOS**: `URLSessionWebSocketTask` sends the two `CF-Access-*` headers on the
      upgrade. You run a one-screen test build I write (M2's first step). **Open, M2.**
 2. Reload after restart: **yes** for `docker restart` (a conversation and its switched model
@@ -539,6 +554,16 @@ container (see the image caveat at the top; M1 reruns on `1.64.1-python`), excep
    long message itself was among the events replaced by a 790-character summary, so the
    model answered from the summary, not from the full paste. Fine for now; a larger window
    (fp8 KV cache, §6) or a vendor model is the answer for long documents.
+10. Conversation lease (found in M1): a loaded conversation has an `owner_lease.json` naming
+    the server instance (container hostname, pid). A server stopped with SIGTERM
+    (`docker stop`, `docker compose up -d`) deletes it, and the next container reads the
+    conversation at once. A server that was killed (`docker rm -f`, a crash, power loss)
+    leaves it: the conversation is still listed and `GET /api/conversations/{id}` answers
+    200, but its events, `agent_final_response` and the socket answer 404 / close 4004
+    "Conversation not found" until the lease runs out, 36 to 60 s in two runs; then the
+    first request takes it over. `docker restart` did not show this in M0 (same hostname).
+    So: `test-branch.sh` recreates with a stop, `--verify-conversation` waits up to 120 s
+    on that 404, and the app does not treat it as a lost chat (§5.5).
 
 Also confirmed: `POST /api/profiles/{name}` body (`llm`, `include_secrets`), with
 `max_input_tokens`, `max_output_tokens`, `temperature`, `stream` applied to the conversation;
@@ -560,7 +585,7 @@ the `assistant` MCP entry end to end (`ActionEvent` `tool_name: "web_search"`,
 | M | Deliverable | Done when |
 |---|---|---|
 | M0 | §10 answered, written into this file | items 2–9 done (5 closed by the draft-9 review, 6–9 by the draft-11 review); item 1a runs in M1, 1b in M2 |
-| M1 | before anything: the staged removal of the old engine is committed. First, by hand: the test hostname in Cloudflare, a throwaway test container and the Access WebSocket check from a computer (§10 item 1a). Then: compose (`llm` moved to `vllm/docker-compose.yml` at 24576 / 0.90, copied from the box file; second openhands volume, no `agent-net`, no `extra_hosts`, VS Code off, port `127.0.0.1:8000`, `depends_on: tools` and a `tools` health check, cloudflared on `llm_internal` too, `dcgm-exporter` behind a profile, the upgrade comment), `.env.example` (the tag comment on its own line), `scripts/openhands-setup.py` (`vllm` plus one LLM profile per vendor key present, `--env-file`, `public_skills: []`, condenser 12,000, placeholder persona, MCP `timeout` unset, `--tools-url`, three-step smoke that accepts both endings, `--verify-conversation` with a search), `scripts/test-branch.sh` (`--image-tag`, the recreate check) | §10 item 1a answered; smoke passes on port 8001 with vLLM on `1.64.1-python`, including after a recreate; `web_search` works from a phone-profile chat |
+| M1 | before anything: the staged removal of the old engine is committed. First, by hand: the test hostname in Cloudflare, a throwaway test container and the Access WebSocket check from a computer (§10 item 1a). Then: compose (`llm` moved to `vllm/docker-compose.yml` at 24576 / 0.90, copied from the box file; second openhands volume, no `agent-net`, no `extra_hosts`, VS Code off, port `127.0.0.1:8000`, `depends_on: tools` and a `tools` health check, cloudflared on `llm_internal` too, `dcgm-exporter` behind a profile, the upgrade comment), `.env.example` (the tag comment on its own line), `scripts/openhands-setup.py` (`vllm` plus one LLM profile per vendor key present, `--env-file`, `public_skills: []`, condenser 12,000, placeholder persona, MCP `timeout` unset, `--tools-url`, three-step smoke that accepts both endings, `--verify-conversation` with a search), `scripts/test-branch.sh` (`--image-tag`, the recreate check) | §10 item 1a answered (**done**); smoke passes on port 8001 with vLLM on `1.64.1-python`, including after a recreate (**done**); `web_search` works from a phone-profile chat (**done**) |
 | M2 | IndexApp: first a one-screen WebSocket test build for §10 item 1b (you run it), then the WebSocket client (first-frame auth, end-of-turn rule, delta rendering, its own idle timer, coming back with the resend check), model picker (global, applied on send), "Test connection" on `/api/profiles`, device tools and the Skills tab removed (Swift written here, built in Xcode); the last old-protocol build archived | a real chat through the test hostname with the service token, status line visible, two messages in one chat, a reply that finished while the phone was locked shown on return |
 | M3 | docs: README and CLAUDE.md match the running stack: draft number (both say draft 8; the plan is draft 12; `CHANGELOG.md` says draft 7), and both name the commit that removed the old engine instead of "git history before 2026-11-29"; README drops the quick tunnel, the single `~/data/SecondBrain/openhands` volume, the `--profile local-llm` step (vLLM from `vllm/docker-compose.yml`), the `wcc-mcp` arrow, the `agent-net` step and the wcc tokens; says prod runs from `~/data/SecondBrain` (§7); `.env.example` stops saying the setup script registers wcc | a fresh clone comes up from the docs |
 | M4 | prod switch (§7) | hostname on openhands, phone on prod URL; after a week the clean-up of §7 (dry run first): old containers and the old app build removed, `llm.yingliu.site` still answers |

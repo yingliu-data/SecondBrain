@@ -1,0 +1,70 @@
+# vLLM inference server (Qwen3-14B-AWQ), split out of SecondBrain's compose.
+#
+# Start:   cd ~/data/vllm && docker compose up -d   (compose project `vllm`)
+# Logs:    docker compose logs -f
+# Stop:    docker compose down
+#
+# Two cross-project dependencies are deliberate and must not be "tidied up":
+#
+#  1. The network `secondbrain_llm_internal` is created and owned by the
+#     SecondBrain project. It is internal:true (no egress), which is why
+#     HF_HUB_OFFLINE=1 is required below. Bring SecondBrain up before this.
+#  2. The HF cache stays under ~/data/SecondBrain/hf_cache (14G, already
+#     populated). With HF_HUB_OFFLINE=1 and no egress, pointing this
+#     elsewhere means the model cannot load at all.
+#
+# container_name is load-bearing: OpenHands' `vllm` LLM profile resolves
+# http://secondbrain-llm:8080/v1.
+#
+# This file is the copy of record; the box runs it from ~/data/vllm/.
+# 24576 / 0.90 is the ceiling of the 16 GB GPU (PLAN.md §6): 32768 does not
+# start, nor does 24576 at 0.85.
+
+services:
+  llm:
+    image: vllm/vllm-openai:v0.11.0
+    container_name: secondbrain-llm
+    restart: unless-stopped
+    ipc: host
+    command:
+      - "--model=Qwen/Qwen3-14B-AWQ"
+      - "--served-model-name=qwen3-14b"
+      - "--quantization=awq_marlin"
+      - "--dtype=float16"
+      - "--max-model-len=24576"
+      - "--max-num-seqs=4"
+      - "--gpu-memory-utilization=0.90"
+      - "--enable-auto-tool-choice"
+      - "--tool-call-parser=hermes"
+      - "--reasoning-parser=qwen3"
+      - "--host=0.0.0.0"
+      - "--port=8080"
+    environment:
+      - HF_HOME=/root/.cache/huggingface
+      - HF_HUB_OFFLINE=1
+    volumes:
+      - ~/data/SecondBrain/hf_cache:/root/.cache/huggingface
+    networks:
+      - llm_internal
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+        limits:
+          memory: 24G
+    healthcheck:
+      # The image ships python3 only - "python" does not exist and silently
+      # made this probe fail 136k times in a row.
+      test: ["CMD-SHELL", "python3 -c 'import urllib.request,sys;sys.exit(0 if urllib.request.urlopen(\"http://localhost:8080/health\",timeout=3).status==200 else 1)'"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 300s
+
+networks:
+  llm_internal:
+    external: true
+    name: secondbrain_llm_internal
