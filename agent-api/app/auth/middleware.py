@@ -21,9 +21,15 @@ def set_tenant_registry(registry: TenantRegistry):
 
 
 def default_tenant() -> Tenant:
-    """The tenant keyed by API_SECRET_KEY (synthesized `default`, or the
-    tenants.json entry that holds that key)."""
-    return _tenants.get_by_api_key(API_SECRET_KEY)
+    """The registry's default tenant: the synthesized `default` (is_default), else
+    the tenants.json entry that holds API_SECRET_KEY."""
+    for t in _tenants.all_tenants():
+        if t.is_default:
+            return t
+    tenant = _tenants.get_by_api_key(API_SECRET_KEY)
+    if tenant is None:
+        raise RuntimeError("AUTH_DISABLED: no default tenant in the registry")
+    return tenant
 
 
 async def verify(request: Request) -> Tenant:
