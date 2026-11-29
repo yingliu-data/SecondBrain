@@ -76,3 +76,16 @@ def test_tampered_body_rejected(tenant_registry):
     headers = signed_headers("wcc-key", BODY)
     r = client.post("/probe", content='{"message":"evil"}', headers=headers)
     assert r.status_code == 401
+
+
+def test_auth_disabled_serves_default_tenant(tenant_registry, monkeypatch):
+    """AUTH_DISABLED (dev only): no headers at all -> the default tenant."""
+    monkeypatch.setattr(middleware, "AUTH_DISABLED", True)
+    client = make_app(tenant_registry)
+    r = client.post("/probe", content=BODY)
+    assert r.status_code == 200
+    assert r.json() == {"tenant": "default"}
+    # A wrong key is ignored too (the phone may still hold prod's key).
+    r = client.post("/probe", content=BODY, headers=signed_headers("nope", BODY))
+    assert r.status_code == 200
+    assert r.json() == {"tenant": "default"}

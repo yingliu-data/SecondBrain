@@ -140,6 +140,10 @@ LLM_STREAM = _flag("LLM_STREAM", True)   # stream: true through the proxy
 
 # ── API ──
 API_SECRET_KEY = os.environ["API_SECRET_KEY"]
+# Dev only (scripts/test-branch.sh): skip the bearer + HMAC + timestamp check and
+# serve every request as the default tenant. Never set it on a server anyone
+# but you can reach.
+AUTH_DISABLED = _flag("AUTH_DISABLED", False)
 TENANTS_FILE = _setting("TENANTS_FILE", "data/tenants.json")
 
 # ── MCP gateway ──

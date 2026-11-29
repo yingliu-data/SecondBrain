@@ -12,11 +12,14 @@
 #   - it shares the prod LLM (secondbrain-llm)
 #   - the default tenant (every local skill, the global prompt, every MCP upstream) uses a
 #     test-only API_SECRET_KEY, generated once into $KEY_FILE (never prod's)
+#   - the API key is NOT checked (AUTH_DISABLED=1): any key in IndexApp works, the
+#     request is served as the default tenant. AUTH=1 restores the check.
 #   - branches with mcp-gateway/ also get a test gateway (secondbrain-test-agent-api-mcp-gateway),
 #     configured from the test tenants.json, reaching wcc-mcp over agent-net
 #
-# Then in IndexApp -> Settings: Server URL = the printed trycloudflare URL,
-# API key = the test default key (cat ~/data/SecondBrain-test/default.key). Set both back afterwards.
+# Then in IndexApp -> Settings: Server URL = the printed trycloudflare URL; the API key
+# can stay as it is (with AUTH=1: the test default key, cat ~/data/SecondBrain-test/default.key).
+# Set the URL back afterwards.
 #
 # Env overrides:
 #   PORT=8001                 host port
@@ -28,6 +31,7 @@
 #   SMOKE=0                   skip the one-turn smoke test before the tunnel opens
 #   NO_TUNNEL=1               stop after the smoke test (local check only, no public URL)
 #   GATEWAY=0                 no mcp-gateway (no MCP tools)
+#   AUTH=1                    check the API key (default: off, any key works)
 #   SMOKE_MSG="..."           the smoke test's message (default: "Reply with exactly: smoke ok")
 set -euo pipefail
 
@@ -180,12 +184,13 @@ for name, u in json.load(open("/data/gateway.json"))["upstreams"].items():
   GW_URL="http://$GW:8090"
 fi
 
-log "Starting $NAME on 127.0.0.1:$PORT (sandbox: $SANDBOX, gateway: $([[ -n "$GW_URL" ]] && echo on || echo off), no Temporal)"
+log "Starting $NAME on 127.0.0.1:$PORT (sandbox: $SANDBOX, gateway: $([[ -n "$GW_URL" ]] && echo on || echo off), API key check: $([[ "${AUTH:-0}" == 1 ]] && echo on || echo 'OFF - any key works'), no Temporal)"
 docker run -d --name "$NAME" \
   --network "$NET_PUBLIC" -p "127.0.0.1:$PORT:8000" \
   -v "$DATA:/root/agent-api/data" \
   -e LLM_URL=http://secondbrain-llm:8080 \
   -e API_SECRET_KEY="$API_SECRET_KEY" \
+  -e AUTH_DISABLED="$([[ "${AUTH:-0}" == 1 ]] && echo 0 || echo 1)" \
   -e LOG_LEVEL=info \
   -e MAX_TOOL_CALLS_PER_TURN=10 \
   -e MAX_INPUT_LENGTH=4096 \
@@ -298,7 +303,7 @@ cat <<EOF
 
   IndexApp -> Settings
     Server URL : $URL
-    API key    : the default tenant's key:  cat $KEY_FILE
+    API key    : $([[ "${AUTH:-0}" == 1 ]] && echo "the default tenant's key:  cat $KEY_FILE" || echo "anything non-empty (not checked; AUTH=1 to require cat $KEY_FILE)")
 
   Logs follow below (gateway: docker logs -f $GW). Ctrl-C stops everything.
 

@@ -3,6 +3,7 @@ import hmac
 import hashlib
 import logging
 from fastapi import Request, HTTPException
+from app.config import API_SECRET_KEY, AUTH_DISABLED
 from app.tenants import Tenant, TenantRegistry
 
 sec_log = logging.getLogger("security")
@@ -14,6 +15,15 @@ _tenants: TenantRegistry | None = None
 def set_tenant_registry(registry: TenantRegistry):
     global _tenants
     _tenants = registry
+    if AUTH_DISABLED:
+        sec_log.warning("AUTH_DISABLED=1: no API key check, every request is the "
+                        f"{default_tenant().name!r} tenant (dev only)")
+
+
+def default_tenant() -> Tenant:
+    """The tenant keyed by API_SECRET_KEY (synthesized `default`, or the
+    tenants.json entry that holds that key)."""
+    return _tenants.get_by_api_key(API_SECRET_KEY)
 
 
 async def verify(request: Request) -> Tenant:
@@ -23,6 +33,10 @@ async def verify(request: Request) -> Tenant:
     computed with that same tenant's key. Returns the resolved Tenant.
     """
     ip = request.client.host if request.client else "unknown"
+
+    if AUTH_DISABLED:
+        request.state.tenant = default_tenant()
+        return request.state.tenant
 
     auth = request.headers.get("Authorization", "")
     tenant = _tenants.get_by_api_key(auth[7:]) if auth.startswith("Bearer ") else None
