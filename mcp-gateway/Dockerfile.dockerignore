@@ -9,6 +9,7 @@
 !flows/pyproject.toml
 !agent-api/pyproject.toml
 !mcp-gateway/pyproject.toml
+!ast-everything/pyproject.toml
 !mcp-gateway/app
 **/__pycache__
 **/*.pyc
