@@ -61,7 +61,10 @@ images. The steps for the switch from the old engine are in PLAN.md §7. From no
    profiles, the `assistant` MCP server and the `phone` agent profile, then runs the smoke
    test. It needs [uv](https://docs.astral.sh/uv/).
 6. In the Cloudflare dashboard, route the hostname to `http://secondbrain-openhands:8000` and
-   put it in the Access application that admits the app's service token.
+   put it in the Access application that admits the app's service token. If the zone has a
+   WAF rule that allow-lists paths for the hostname, it must allow `/api/profiles`,
+   `/api/agent-profiles`, `/api/conversations*`, `/sockets/events/*` and `/health`
+   (PLAN.md §7).
 
 In the app: Server URL = the hostname, API Key = `OH_SESSION_API_KEYS_0`, plus the service
 token's Client ID and Secret.

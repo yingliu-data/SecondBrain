@@ -440,6 +440,27 @@ checkout only builds images.
    the hostname `secondbrain.yingliu.site` at `secondbrain-openhands:8000` in the
    Cloudflare dashboard (cloudflared itself untouched); set the phone back to the prod URL.
 
+**The zone's firewall rule** (found at the switch, 2026-11-30). `yingliu.site` has a WAF
+custom rule that blocks every path on `secondbrain.yingliu.site` outside an allow-list, in
+front of Access. It listed the old engine's paths, so after the hostname moved every new
+path got Cloudflare's "Why have I been blocked?" page (a 403 without the `cf-access-aud`
+header, which is how to tell it from an Access refusal) and nothing reached OpenHands. The
+rule is now:
+
+```text
+(http.host eq "secondbrain.yingliu.site") and not (http.request.uri.path eq "/health" or
+http.request.uri.path eq "/api/profiles" or http.request.uri.path eq "/api/agent-profiles" or
+starts_with(http.request.uri.path, "/api/conversations") or
+starts_with(http.request.uri.path, "/sockets/events/"))
+```
+
+It keeps `/api/settings`, `/api/bash`, `/api/file`, `/docs` and `/openapi.json` unreachable
+from outside, a second layer for the root key (§0); the per-conversation shell and file
+endpoints under `/api/conversations/{id}/` are behind Access and the key only. A new app
+endpoint outside these prefixes needs the rule changed first. The test hostname has no such
+rule. Rolling back to the old engine needs the old allow-list back (`/health`,
+`/api/v1/chat`, `/api/v1/tool-result`, `/api/v1/skills`).
+
 **Rollback.** After M2 the app speaks only the new protocol (§5.7), so moving the hostname
 back alone gives it a server it cannot talk to. Rollback is: the hostname back to
 `secondbrain-agent-api:8000`, and the last old-protocol app build reinstalled. That build is
@@ -590,7 +611,7 @@ the `assistant` MCP entry end to end (`ActionEvent` `tool_name: "web_search"`,
 | M1 | before anything: the staged removal of the old engine is committed. First, by hand: the test hostname in Cloudflare, a throwaway test container and the Access WebSocket check from a computer (§10 item 1a). Then: compose (`llm` moved to `vllm/docker-compose.yml` at 24576 / 0.90, copied from the box file; second openhands volume, no `agent-net`, no `extra_hosts`, VS Code off, port `127.0.0.1:8000`, `depends_on: tools` and a `tools` health check, cloudflared on `llm_internal` too, `dcgm-exporter` behind a profile, the upgrade comment), `.env.example` (the tag comment on its own line), `scripts/openhands-setup.py` (`vllm` plus one LLM profile per vendor key present, `--env-file`, `public_skills: []`, condenser 12,000, placeholder persona, MCP `timeout` unset, `--tools-url`, three-step smoke that accepts both endings, `--verify-conversation` with a search), `scripts/test-branch.sh` (`--image-tag`, the recreate check) | §10 item 1a answered (**done**); smoke passes on port 8001 with vLLM on `1.64.1-python`, including after a recreate (**done**); `web_search` works from a phone-profile chat (**done**) |
 | M2 | IndexApp: first a one-screen WebSocket test build for §10 item 1b (you run it), then the WebSocket client (first-frame auth, end-of-turn rule, delta rendering, its own idle timer, coming back with the resend check), model picker (global, applied on send), "Test connection" on `/api/profiles`, device tools and the Skills tab removed (Swift written here, built in Xcode); the last old-protocol build archived | a real chat through the test hostname with the service token, status line visible, two messages in one chat, a reply that finished while the phone was locked shown on return (**done** 2026-11-30, IndexApp branch `feat/openhands-client`) |
 | M3 | docs: README and CLAUDE.md match the running stack: draft number (both say draft 8; the plan is draft 12; `CHANGELOG.md` says draft 7), and both name the commit that removed the old engine instead of "git history before 2026-11-29"; README drops the quick tunnel, the single `~/data/SecondBrain/openhands` volume, the `--profile local-llm` step (vLLM from `vllm/docker-compose.yml`), the `wcc-mcp` arrow, the `agent-net` step and the wcc tokens; says prod runs from `~/data/SecondBrain` (§7); `.env.example` stops saying the setup script registers wcc | a fresh clone comes up from the docs (docs written 2026-11-30; not yet tried on a fresh box) |
-| M4 | prod switch (§7) | hostname on openhands, phone on prod URL; after a week the clean-up of §7 (dry run first): old containers and the old app build removed, `llm.yingliu.site` still answers |
+| M4 | prod switch (§7) | hostname on openhands, phone on prod URL (**done** 2026-11-30: prod compose and `.env` from commit `21e9705`, old file kept as `docker-compose.yml.old-engine`, the zone's firewall rule changed, §7); after a week, from 2026-12-07, the clean-up of §7 (dry run first): old containers and the old app build removed, `llm.yingliu.site` still answers (**open**) |
 | M5 | wcc proxy with the question relay (§4) | a wcc tool call and a relayed question both complete from a chat |
 | M6 | OpenShell variant (§9) | both gates pass on the test stack |
 | later | avatar page backend; scheduled prompts; the terminal tool; fp8 KV cache | separate drafts |
