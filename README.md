@@ -4,8 +4,8 @@ A personal AI assistant: the [IndexApp](https://github.com/yingliu-data/IndexApp
 talking, through a Cloudflare tunnel, to an [OpenHands](https://docs.openhands.dev) agent-server
 that runs on a local vLLM (or OpenAI, Anthropic, Gemini by profile) and calls MCP tools.
 
-The design of record is [PLAN.md](PLAN.md) (draft 8). The previous custom engine was removed
-on 2026-11-29; see the git history before that date.
+The design of record is [PLAN.md](PLAN.md) (draft 12). The previous custom engine was removed
+in commit `8471cea`; the commit before it, `a01eaad`, is the last one that has it.
 
 ## Repos
 
@@ -23,30 +23,51 @@ on 2026-11-29; see the git history before that date.
                               openhands (agent-server)
                                  REST /api/* · WebSocket /sockets/events/{id}
                                  LLM profiles · MCP registry · agent profile `phone`
-                                 │                 │                 │
-                                 ▼                 ▼                 ▼
-                      secondbrain-llm (vLLM)   wcc-mcp :8765      tools (web_search MCP)
+                                 │                              │
+                                 ▼                              ▼
+                      secondbrain-llm (vLLM,              tools (web_search MCP)
+                      compose project `vllm`)
 ```
 
-| Service | Image | Role |
+| Service | Where | Role |
 |---|---|---|
-| `llm` | `vllm/vllm-openai` | Qwen3-14B-AWQ, OpenAI-compatible on :8080 (`--profile local-llm`) |
-| `openhands` | `ghcr.io/openhands/agent-server:<tag>` | the agent; conversations on `~/data/SecondBrain/openhands` |
-| `tools` | built from `tools/Dockerfile` | the `assistant` MCP server: `web_search` |
-| `cloudflared` | `cloudflare/cloudflared` | the tunnel; Cloudflare Access in front |
+| `openhands` | [docker-compose.yml](docker-compose.yml), `ghcr.io/openhands/agent-server:<tag>` | the agent; conversations on `~/data/SecondBrain/openhands/workspace`, profiles and the MCP registry on `~/data/SecondBrain/openhands/config` |
+| `tools` | [docker-compose.yml](docker-compose.yml), built from `tools/Dockerfile` | the `assistant` MCP server: `web_search` |
+| `cloudflared` | [docker-compose.yml](docker-compose.yml) | the tunnel; Cloudflare Access in front |
+| `llm` | [vllm/docker-compose.yml](vllm/docker-compose.yml), `vllm/vllm-openai` | Qwen3-14B-AWQ, OpenAI-compatible on :8080, container `secondbrain-llm` |
+
+The OpenHands session key is a root credential on the server (its API can run shell
+commands), so the server is never reachable without Cloudflare Access in front; its port is
+published on localhost only.
 
 ## Deployment
 
-1. Copy `.env.example` to `.env` and fill it in (`OPENHANDS_IMAGE_TAG`, the two `OH_*` secrets,
-   `CF_TUNNEL_TOKEN`, the wcc tokens, vendor keys).
-2. `docker network create agent-net` once (wcc-mcp joins it).
-3. `docker compose --profile local-llm up -d`.
-4. `scripts/openhands-setup.py` (PLAN.md §3; written in milestone M1) creates the LLM profiles,
-   registers the MCP servers, activates the `phone` agent profile and runs the smoke test.
-5. Point the Cloudflare hostname at `secondbrain-openhands:8000`.
+On the box, prod runs from `~/data/SecondBrain/` (its own `docker-compose.yml` and `.env`,
+not a git checkout). The checkout and that directory are both compose project `secondbrain`,
+so run `docker compose up` / `down` for it in `~/data/SecondBrain` only; the checkout builds
+images. The steps for the switch from the old engine are in PLAN.md §7. From nothing:
 
-Upgrading OpenHands is a tag bump in `.env`, the setup script's schema check and smoke test,
-then `docker compose up -d openhands`.
+1. Copy `.env.example` to `.env` and fill it in: `OPENHANDS_IMAGE_TAG`, the two `OH_*` secrets,
+   `CF_TUNNEL_TOKEN`, and the key of each LLM vendor wanted in the app's model picker.
+2. Create the two volume directories and give them to the image's user (uid 10001):
+   `mkdir -p ~/data/SecondBrain/openhands/{workspace,config}` and
+   `sudo chown 10001:10001 ~/data/SecondBrain/openhands/{workspace,config}`.
+3. `docker compose up -d` starts `tools`, `openhands` and `cloudflared` and creates the
+   networks.
+4. `docker compose -f vllm/docker-compose.yml up -d` starts the local model (it joins the
+   network made in step 3, and needs the model in `~/data/SecondBrain/hf_cache`). Wait until
+   `secondbrain-llm` is healthy.
+5. `scripts/openhands-setup.py --url http://127.0.0.1:8000 --env-file .env` creates the LLM
+   profiles, the `assistant` MCP server and the `phone` agent profile, then runs the smoke
+   test. It needs [uv](https://docs.astral.sh/uv/).
+6. In the Cloudflare dashboard, route the hostname to `http://secondbrain-openhands:8000` and
+   put it in the Access application that admits the app's service token.
+
+In the app: Server URL = the hostname, API Key = `OH_SESSION_API_KEYS_0`, plus the service
+token's Client ID and Secret.
+
+Upgrades are in PLAN.md §8: a new OpenHands tag passes `scripts/test-branch.sh` before prod's
+`.env` names it.
 
 ## Development
 
@@ -57,5 +78,7 @@ uvx ruff@0.14.0 check .
 docker compose build tools
 ```
 
-The side-by-side test flow (a second OpenHands on another port behind a quick tunnel) is
-described in PLAN.md §7 and lands with milestone M1.
+`scripts/test-branch.sh <branch>` (or `--here` for the checkout as it is) runs a second
+OpenHands with its own `tools` container next to prod, on `127.0.0.1:8001`: setup, smoke,
+then a recreate check. It is reached like prod, through the prod cloudflared and Access, on
+`secondbrain-test.yingliu.site`; `--down` stops it (PLAN.md §7).

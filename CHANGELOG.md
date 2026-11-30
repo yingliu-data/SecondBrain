@@ -1,11 +1,14 @@
 # Changelog
 
-## Unreleased - 29 November 2026
+## Unreleased - 30 November 2026
 
 ### Server
-- refactor!: remove the custom agent engine (harness microVM guest + protocol, agent-api host worker, mcp-gateway, Temporal flows, the agent-api FastAPI server with its skills, tenants, auth and the device tools). The engine is now the OpenHands agent-server (PLAN.md draft 7), driven directly by the iPhone app
+- refactor!: remove the custom agent engine (harness microVM guest + protocol, agent-api host worker, mcp-gateway, Temporal flows, the agent-api FastAPI server with its skills, tenants, auth and the device tools). The engine is now the OpenHands agent-server (PLAN.md draft 12), driven directly by the iPhone app
 - feat: `tools/`, the `assistant` MCP server (web_search over streamable HTTP) for OpenHands
-- build: compose runs vLLM, openhands, tools and cloudflared; CI tests the `tools` and `ast-everything` members
+- feat: `scripts/openhands-setup.py` creates the LLM profiles, the MCP server and the `phone` agent profile on a running OpenHands, and smoke-tests them over the WebSocket; `--verify-conversation` re-checks an old conversation
+- feat: `scripts/test-branch.sh` runs a second OpenHands next to prod (setup, smoke, recreate check); `--image-tag` tests an upgrade first
+- build: compose runs openhands, tools and cloudflared; vLLM moves to `vllm/docker-compose.yml` (24576 context, the GPU's limit); CI tests the `tools` and `ast-everything` members
+- docs: README and CLAUDE.md describe the running stack and where prod runs
 - BREAKING CHANGE: the avatar page (robot.yingliu.site) has no backend until a later draft; ElevenLabs is gone from the docs (the app speaks with the system voice)
 
 ## 0.12.5 - 23 July 2026
